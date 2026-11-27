@@ -18,19 +18,33 @@ export function measureEntangledPair(
   randomRelation: number,
   visibility = 1,
 ): EntangledOutcomes {
-  const angleDifference = basisAngle(aliceBasis) - basisAngle(bobBasis);
-  const sameOutcomeProbability =
-    (1 + visibility * Math.cos(2 * angleDifference)) / 2;
+  return measureEntangledPairAtAngles(
+    basisAngle(aliceBasis),
+    basisAngle(bobBasis),
+    mode,
+    randomAlice,
+    randomRelation,
+    visibility,
+  );
+}
+
+export function measureEntangledPairAtAngles(
+  aliceAngle: number,
+  bobAngle: number,
+  mode: EntanglementMode,
+  randomAlice: number,
+  randomRelation: number,
+  visibility = 1,
+): EntangledOutcomes {
+  const angleDifference = aliceAngle - bobAngle;
+  const correlation =
+    (mode === "correlated" ? 1 : -1) *
+    visibility *
+    Math.cos(angleDifference);
+  const sameOutcomeProbability = (1 + correlation) / 2;
   const alice = (randomAlice < 0.5 ? 0 : 1) as 0 | 1;
   const sameOutcome = randomRelation < sameOutcomeProbability;
-  const bobRaw =
-    (mode === "correlated"
-      ? sameOutcome
-        ? alice
-        : 1 - alice
-      : sameOutcome
-        ? 1 - alice
-        : alice) as 0 | 1;
+  const bobRaw = (sameOutcome ? alice : 1 - alice) as 0 | 1;
 
   return { alice, bobRaw };
 }

@@ -1,12 +1,16 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  basisAngle,
-  basisLabel,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import {
   correctedBobBit,
-  measureEntangledPair,
-  type Basis,
+  measureEntangledPairAtAngles,
   type EntanglementMode,
 } from "@/lib/entanglement";
 import {
@@ -16,13 +20,26 @@ import {
 } from "@/lib/randomness";
 
 const ITERATION_LIMIT = 256;
-const DEFAULT_THRESHOLD = 11;
-const DEFAULT_SAMPLE_PERCENT = 25;
+const ANALYZER_ANGLE_STEP = 22.5;
+const ANALYZER_ANGLES = Array.from(
+  { length: 16 },
+  (_, index) => index * ANALYZER_ANGLE_STEP,
+);
+const DEFAULT_BELL_ALICE_ANGLES = [0, 90, 180];
+const DEFAULT_BELL_BOB_ANGLES = [45, 135, 225];
+
+interface AnglePair {
+  alice: number;
+  bob: number;
+}
+
+type PairPool = "bell" | "key" | "discard";
 
 interface MeasurementRecord {
   iteration: number;
-  aliceBasis: Basis;
-  bobBasis: Basis;
+  aliceAngle: number;
+  bobAngle: number;
+  pool: PairPool;
   mode: EntanglementMode;
   aliceBit: 0 | 1;
   bobRaw: 0 | 1;
@@ -40,13 +57,14 @@ interface MeasurementRecord {
 }
 
 interface ComparisonRow extends MeasurementRecord {
-  status: "Kept" | "Discarded";
+  status: PairPool;
 }
 
 interface ActivePair {
   iteration: number;
-  aliceBasis: Basis;
-  bobBasis: Basis;
+  aliceAngle: number;
+  bobAngle: number;
+  pool: PairPool;
   mode: EntanglementMode;
   eveIntercepted: boolean;
   aliceBit: 0 | 1;
@@ -64,13 +82,264 @@ interface ActivePair {
 };
 
 interface SecurityResult {
-  sampled: number;
-  mismatches: number;
-  qber: number;
-  threshold: number;
+  chsh: number | null;
+  standardError: number | null;
+  bellSamples: number;
+  quartetsConfigured: number;
+  correlations: PairCorrelation[];
+  bestQuartet: ChshQuartetResult | null;
   passed: boolean;
-  sampleIterations: number[];
   message: string;
+}
+
+interface PairCorrelation {
+  pair: AnglePair;
+  value: number;
+  samples: number;
+}
+
+interface ChshQuartetResult {
+  aliceAngles: [number, number];
+  bobAngles: [number, number];
+  signs: [number, number, number, number];
+  samples: [number, number, number, number];
+}
+
+const CHSH_SIGN_PATTERNS: [number, number, number, number][] = [
+  [1, 1, 1, -1],
+  [1, 1, -1, 1],
+  [1, -1, 1, 1],
+  [-1, 1, 1, 1],
+];
+
+function normalizeAngle(angle: number) {
+  return ((angle % 360) + 360) % 360;
+}
+
+function anglePairKey(pair: AnglePair) {
+  return `${normalizeAngle(pair.alice)}:${normalizeAngle(pair.bob)}`;
+}
+
+function angleSettingsKey(aliceAngles: number[], bobAngles: number[]) {
+  return `${aliceAngles.join(",")}|${bobAngles.join(",")}`;
+}
+
+function formatAngle(angle: number) {
+  return `${Number.isInteger(angle) ? angle : angle.toFixed(1)}°`;
+}
+
+function createAnglePairs(aliceAngles: number[], bobAngles: number[]) {
+  return aliceAngles.flatMap((alice) =>
+    bobAngles.map((bob) => ({ alice, bob })),
+  );
+}
+
+function mergeAnglePairs(existing: AnglePair[], additions: AnglePair[]) {
+  const merged = [...existing];
+  const seen = new Set(existing.map(anglePairKey));
+  for (const pair of additions) {
+    const key = anglePairKey(pair);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(pair);
+    }
+  }
+  return merged;
+}
+
+function hasCompleteChshQuartet(pairs: AnglePair[]) {
+  const aliceAngles = [...new Set(pairs.map((pair) => normalizeAngle(pair.alice)))];
+  const bobAngles = [...new Set(pairs.map((pair) => normalizeAngle(pair.bob)))];
+  const availablePairs = new Set(pairs.map(anglePairKey));
+  for (let aliceFirst = 0; aliceFirst < aliceAngles.length; aliceFirst += 1) {
+    for (let aliceSecond = aliceFirst + 1; aliceSecond < aliceAngles.length; aliceSecond += 1) {
+      for (let bobFirst = 0; bobFirst < bobAngles.length; bobFirst += 1) {
+        for (let bobSecond = bobFirst + 1; bobSecond < bobAngles.length; bobSecond += 1) {
+          if (
+            [
+              { alice: aliceAngles[aliceFirst], bob: bobAngles[bobFirst] },
+              { alice: aliceAngles[aliceFirst], bob: bobAngles[bobSecond] },
+              { alice: aliceAngles[aliceSecond], bob: bobAngles[bobFirst] },
+              { alice: aliceAngles[aliceSecond], bob: bobAngles[bobSecond] },
+            ].every((pair) => availablePairs.has(anglePairKey(pair)))
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function calculateChshResult(
+  records: MeasurementRecord[],
+  bellPairs: AnglePair[],
+): SecurityResult {
+  const bellRecords = records.filter((record) => record.pool === "bell");
+  const grouped = new Map<string, number[]>();
+  for (const record of bellRecords) {
+    const key = anglePairKey({
+      alice: record.aliceAngle,
+      bob: record.bobAngle,
+    });
+    const outcomes = grouped.get(key) ?? [];
+    outcomes.push(record.aliceBit === record.bobRaw ? 1 : -1);
+    grouped.set(key, outcomes);
+  }
+
+  const correlations: PairCorrelation[] = bellPairs.map((pair) => {
+    const outcomes = grouped.get(anglePairKey(pair)) ?? [];
+    return {
+      pair,
+      samples: outcomes.length,
+      value: outcomes.length
+        ? outcomes.reduce((sum, outcome) => sum + outcome, 0) / outcomes.length
+        : 0,
+    };
+  });
+  const correlationByPair = new Map(
+    correlations.map((correlation) => [
+      anglePairKey(correlation.pair),
+      correlation,
+    ]),
+  );
+  const aliceAngles = [...new Set(bellPairs.map((pair) => normalizeAngle(pair.alice)))];
+  const bobAngles = [...new Set(bellPairs.map((pair) => normalizeAngle(pair.bob)))];
+  const configuredQuartets: {
+    theoreticalMagnitude: number;
+    quartet: ChshQuartetResult;
+  }[] = [];
+
+  for (let aliceFirst = 0; aliceFirst < aliceAngles.length; aliceFirst += 1) {
+    for (let aliceSecond = aliceFirst + 1; aliceSecond < aliceAngles.length; aliceSecond += 1) {
+      for (let bobFirst = 0; bobFirst < bobAngles.length; bobFirst += 1) {
+        for (let bobSecond = bobFirst + 1; bobSecond < bobAngles.length; bobSecond += 1) {
+          const quartetPairs: [AnglePair, AnglePair, AnglePair, AnglePair] = [
+            { alice: aliceAngles[aliceFirst], bob: bobAngles[bobFirst] },
+            { alice: aliceAngles[aliceFirst], bob: bobAngles[bobSecond] },
+            { alice: aliceAngles[aliceSecond], bob: bobAngles[bobFirst] },
+            { alice: aliceAngles[aliceSecond], bob: bobAngles[bobSecond] },
+          ];
+          if (
+            quartetPairs.some(
+              (pair) => !correlationByPair.has(anglePairKey(pair)),
+            )
+          ) {
+            continue;
+          }
+
+          let selectedSigns = CHSH_SIGN_PATTERNS[0];
+          let theoreticalMagnitude = -1;
+          for (const signs of CHSH_SIGN_PATTERNS) {
+            const theoretical = quartetPairs.reduce(
+              (sum, pair, index) =>
+                sum +
+                signs[index] *
+                  Math.cos(
+                    ((pair.alice - pair.bob) * Math.PI) / 180,
+                  ),
+              0,
+            );
+            if (Math.abs(theoretical) > theoreticalMagnitude) {
+              selectedSigns = signs;
+              theoreticalMagnitude = Math.abs(theoretical);
+            }
+          }
+
+          configuredQuartets.push({
+            theoreticalMagnitude,
+            quartet: {
+              aliceAngles: [
+                aliceAngles[aliceFirst],
+                aliceAngles[aliceSecond],
+              ],
+              bobAngles: [bobAngles[bobFirst], bobAngles[bobSecond]],
+              signs: selectedSigns,
+              samples: quartetPairs.map(
+                (pair) =>
+                  correlationByPair.get(anglePairKey(pair))?.samples ?? 0,
+              ) as [number, number, number, number],
+            },
+          });
+        }
+      }
+    }
+  }
+
+  const configured = configuredQuartets.sort(
+    (left, right) => right.theoreticalMagnitude - left.theoreticalMagnitude,
+  );
+  const selectedQuartet = configured[0]?.quartet ?? null;
+  const selectedCorrelations = selectedQuartet
+    ? [
+      correlationByPair.get(anglePairKey({
+          alice: selectedQuartet.aliceAngles[0],
+          bob: selectedQuartet.bobAngles[0],
+      })),
+      correlationByPair.get(anglePairKey({
+          alice: selectedQuartet.aliceAngles[0],
+          bob: selectedQuartet.bobAngles[1],
+      })),
+      correlationByPair.get(anglePairKey({
+          alice: selectedQuartet.aliceAngles[1],
+          bob: selectedQuartet.bobAngles[0],
+      })),
+      correlationByPair.get(anglePairKey({
+          alice: selectedQuartet.aliceAngles[1],
+          bob: selectedQuartet.bobAngles[1],
+      })),
+      ]
+    : [];
+  const hasAllSamples =
+    !!selectedQuartet &&
+    selectedCorrelations.length === 4 &&
+    selectedCorrelations.every(
+      (correlation) => correlation && correlation.samples > 0,
+    );
+  const hasVarianceSamples =
+    hasAllSamples &&
+    selectedCorrelations.every(
+      (correlation) => correlation && correlation.samples > 1,
+    );
+  const chsh = selectedQuartet && hasAllSamples
+    ? Math.abs(
+        selectedCorrelations.reduce(
+          (sum, correlation, index) =>
+            sum +
+            selectedQuartet.signs[index] * (correlation?.value ?? 0),
+          0,
+        ),
+      )
+    : null;
+  const standardError =
+    selectedQuartet && hasVarianceSamples
+      ? Math.sqrt(
+          selectedCorrelations.reduce((sum, correlation) => {
+            if (!correlation) return sum;
+            return (
+              sum +
+              (1 - correlation.value ** 2) / (correlation.samples - 1)
+            );
+          }, 0),
+        )
+      : null;
+  const passed = chsh !== null && chsh > 2;
+  return {
+    chsh,
+    standardError,
+    bellSamples: bellRecords.length,
+    quartetsConfigured: configured.length,
+    correlations,
+    bestQuartet: selectedQuartet,
+    passed,
+    message:
+      chsh === null
+        ? "Insufficient Bell-test measurements for a complete CHSH setting quartet."
+        : passed
+          ? "CHSH inequality violated: the measured S value is above the classical bound."
+          : "No CHSH violation observed: the measured S value does not exceed the classical bound.",
+  };
 }
 
 function PhotonGlyph({
@@ -136,7 +405,7 @@ function PhotonGlyph({
         </text>
         <title>
           {isAlice ? "Photon A" : "Photon B"} |{" "}
-          {((angle % 180) + 180).toFixed(1)}° visualization | iteration{" "}
+          {(((angle % 360) + 360) % 360).toFixed(1)}° visualization | iteration{" "}
           {active.iteration} | {measured ? "measured" : "in flight"} | r ={" "}
           {randomValue.toFixed(5)}
         </title>
@@ -145,11 +414,129 @@ function PhotonGlyph({
   );
 }
 
-function basisText(basis: Basis) {
-  return {
-    name: basis === "rectilinear" ? "Rectilinear" : "Diagonal",
-    angles: basis === "rectilinear" ? "0° / 90°" : "45° / 135°",
+function AnalyzerDial({
+  party,
+  angle,
+  onAngleChange,
+  disabled,
+}: {
+  party: "alice" | "bob";
+  angle: number;
+  onAngleChange: (angle: number) => void;
+  disabled: boolean;
+}) {
+  const title = party === "alice" ? "Alice" : "Bob";
+  const setAngleFromPointer = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const x = event.clientX - (bounds.left + bounds.width / 2);
+    const y = event.clientY - (bounds.top + bounds.height / 2);
+    const degrees = (Math.atan2(y, x) * 180) / Math.PI + 90;
+    const snapped =
+      Math.round(normalizeAngle(degrees) / ANALYZER_ANGLE_STEP) *
+      ANALYZER_ANGLE_STEP;
+    onAngleChange(normalizeAngle(snapped));
   };
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (disabled) return;
+    let nextAngle: number;
+    switch (event.key) {
+      case "ArrowUp":
+      case "ArrowRight":
+        nextAngle = normalizeAngle(angle + ANALYZER_ANGLE_STEP);
+        break;
+      case "ArrowDown":
+      case "ArrowLeft":
+        nextAngle = normalizeAngle(angle - ANALYZER_ANGLE_STEP);
+        break;
+      case "Home":
+        nextAngle = 0;
+        break;
+      case "End":
+        nextAngle = 360 - ANALYZER_ANGLE_STEP;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    onAngleChange(nextAngle);
+  };
+  const tickMarks = Array.from({ length: 16 }, (_, index) => {
+    const degrees = index * ANALYZER_ANGLE_STEP;
+    const radians = (degrees * Math.PI) / 180 - Math.PI / 2;
+    const major = index % 2 === 0;
+    const innerRadius = major ? 37 : 40;
+    return {
+      key: degrees,
+      x1: 50 + Math.cos(radians) * innerRadius,
+      y1: 50 + Math.sin(radians) * innerRadius,
+      x2: 50 + Math.cos(radians) * 45,
+      y2: 50 + Math.sin(radians) * 45,
+      label:
+        index % 4 === 0
+          ? {
+              value: degrees,
+              x: 50 + Math.cos(radians) * 31,
+              y: 50 + Math.sin(radians) * 31 + 1.5,
+            }
+          : null,
+    };
+  });
+
+  return (
+    <div
+      className={`analyzer-dial ${party}-dial${disabled ? " disabled" : ""}`}
+      role="slider"
+      aria-label={`${title} analyzer angle`}
+      aria-valuemin={0}
+      aria-valuemax={360}
+      aria-valuenow={angle}
+      aria-valuetext={formatAngle(angle)}
+      aria-disabled={disabled}
+      tabIndex={disabled ? -1 : 0}
+      onPointerDown={(event) => {
+        if (disabled) return;
+        event.currentTarget.setPointerCapture(event.pointerId);
+        setAngleFromPointer(event);
+      }}
+      onPointerMove={(event) => {
+        if (!disabled && event.buttons === 1) setAngleFromPointer(event);
+      }}
+      onKeyDown={handleKeyDown}
+    >
+      <svg viewBox="0 0 100 100" aria-hidden="true">
+        <circle className="dial-face" cx="50" cy="50" r="48" />
+        {tickMarks.map((tick) => (
+          <g key={tick.key}>
+            <line
+              className={`dial-tick ${tick.label ? "major" : ""}`}
+              x1={tick.x1}
+              y1={tick.y1}
+              x2={tick.x2}
+              y2={tick.y2}
+            />
+            {tick.label && (
+              <text className="dial-scale-label" x={tick.label.x} y={tick.label.y}>
+                {tick.label.value}
+              </text>
+            )}
+          </g>
+        ))}
+        <line
+          className="dial-needle"
+          x1="50"
+          y1="50"
+          x2="50"
+          y2="23"
+          transform={`rotate(${angle} 50 50)`}
+        />
+        <circle className="dial-hub" cx="50" cy="50" r="3" />
+        <circle className="dial-readout" cx="50" cy="58" r="10" />
+        <text className="dial-angle-label" x="50" y="60">
+          {angle}°
+        </text>
+      </svg>
+    </div>
+  );
 }
 
 function formatBits(bits: (0 | 1)[]) {
@@ -167,16 +554,38 @@ function toHex(bits: (0 | 1)[]) {
 
 function measureReplacementPhoton(
   polarizationAngle: number,
-  basis: Basis,
+  analyzerAngle: number,
   randomValue: number,
 ): 0 | 1 {
-  const probabilityZero = Math.cos(polarizationAngle - basisAngle(basis)) ** 2;
+  const probabilityZero =
+    Math.cos((polarizationAngle - analyzerAngle) / 2) ** 2;
   return (randomValue < probabilityZero ? 0 : 1) as 0 | 1;
 }
 
 export default function QKDSimulator() {
-  const [aliceBasis, setAliceBasis] = useState<Basis>("rectilinear");
-  const [bobBasis, setBobBasis] = useState<Basis>("rectilinear");
+  const [aliceAngle, setAliceAngle] = useState(0);
+  const [bobAngle, setBobAngle] = useState(0);
+  const [bellAliceAngles, setBellAliceAngles] = useState(
+    DEFAULT_BELL_ALICE_ANGLES,
+  );
+  const [bellBobAngles, setBellBobAngles] = useState(
+    DEFAULT_BELL_BOB_ANGLES,
+  );
+  const [appliedBellSettings, setAppliedBellSettings] = useState(() =>
+    angleSettingsKey(DEFAULT_BELL_ALICE_ANGLES, DEFAULT_BELL_BOB_ANGLES),
+  );
+  const [bellPairs, setBellPairs] = useState(() =>
+    createAnglePairs(DEFAULT_BELL_ALICE_ANGLES, DEFAULT_BELL_BOB_ANGLES),
+  );
+  const [keyPairs, setKeyPairs] = useState(() =>
+    ANALYZER_ANGLES.map((angle) => ({ alice: angle, bob: angle })),
+  );
+  const [candidatePairs, setCandidatePairs] = useState(() =>
+    createAnglePairs(ANALYZER_ANGLES, ANALYZER_ANGLES),
+  );
+  const [newKeyAliceAngle, setNewKeyAliceAngle] = useState(0);
+  const [newKeyBobAngle, setNewKeyBobAngle] = useState(0);
+  const [setupNotice, setSetupNotice] = useState("");
   const [mode, setMode] = useState<EntanglementMode>("correlated");
   const [eveEnabled, setEveEnabled] = useState(false);
   const [results, setResults] = useState<MeasurementRecord[]>([]);
@@ -188,8 +597,6 @@ export default function QKDSimulator() {
   const [isStarting, setIsStarting] = useState(false);
   const [isComparing, setIsComparing] = useState(false);
   const [security, setSecurity] = useState<SecurityResult | null>(null);
-  const [samplePercent, setSamplePercent] = useState(DEFAULT_SAMPLE_PERCENT);
-  const [qberThreshold, setQberThreshold] = useState(DEFAULT_THRESHOLD);
   const [status, setStatus] = useState("Ready");
   const [hoveredPhoton, setHoveredPhoton] = useState<"alice" | "bob" | null>(
     null,
@@ -203,8 +610,11 @@ export default function QKDSimulator() {
   const comparingRef = useRef(false);
   const requestIdRef = useRef(0);
   const iterationRef = useRef(0);
-  const aliceBasisRef = useRef(aliceBasis);
-  const bobBasisRef = useRef(bobBasis);
+  const aliceAngleRef = useRef(aliceAngle);
+  const bobAngleRef = useRef(bobAngle);
+  const bellPairsRef = useRef(bellPairs);
+  const keyPairsRef = useRef(keyPairs);
+  const candidatePairsRef = useRef(candidatePairs);
   const modeRef = useRef(mode);
   const eveRef = useRef(eveEnabled);
   const activeRef = useRef<ActivePair | null>(null);
@@ -212,8 +622,11 @@ export default function QKDSimulator() {
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const rowsEndRef = useRef<HTMLTableRowElement>(null);
 
-  aliceBasisRef.current = aliceBasis;
-  bobBasisRef.current = bobBasis;
+  aliceAngleRef.current = aliceAngle;
+  bobAngleRef.current = bobAngle;
+  bellPairsRef.current = bellPairs;
+  keyPairsRef.current = keyPairs;
+  candidatePairsRef.current = candidatePairs;
   modeRef.current = mode;
   eveRef.current = eveEnabled;
   activeRef.current = activePair;
@@ -233,6 +646,119 @@ export default function QKDSimulator() {
     timersRef.current.clear();
   }, []);
 
+  const configurationLocked =
+    isRunning ||
+    isStarting ||
+    !!activePair ||
+    results.length > 0 ||
+    comparisonRows.length > 0 ||
+    isComparing ||
+    !!security;
+
+  const toggleBellAngle = (party: "alice" | "bob", angle: number) => {
+    const setter =
+      party === "alice" ? setBellAliceAngles : setBellBobAngles;
+    setter((current) =>
+      current.includes(angle)
+        ? current.filter((value) => value !== angle)
+        : [...current, angle].sort((left, right) => left - right),
+    );
+    setSetupNotice("");
+  };
+
+  const generateBellPairs = () => {
+    if (configurationLocked) return;
+    if (bellAliceAngles.length < 2 || bellBobAngles.length < 2) {
+      setSetupNotice(
+        "Bell test cannot be performed without a minimum of two angles for Alice and Bob.",
+      );
+      return;
+    }
+    if (bellAliceAngles.length !== bellBobAngles.length) {
+      setSetupNotice(
+        "Select the same number of analyzer angles for Alice and Bob before generating Bell-test pairs.",
+      );
+      return;
+    }
+
+    const generatedPairs = createAnglePairs(bellAliceAngles, bellBobAngles);
+    const conflicts = generatedPairs.filter((pair) =>
+      keyPairs.some((keyPair) => anglePairKey(keyPair) === anglePairKey(pair)),
+    );
+    if (conflicts.length) {
+      setSetupNotice(
+        `Cannot add Bell-test pairs already assigned to key generation: ${conflicts
+          .slice(0, 3)
+          .map((pair) => `(${formatAngle(pair.alice)}, ${formatAngle(pair.bob)})`)
+          .join(", ")}${conflicts.length > 3 ? ", …" : ""}. Remove them from the key pool first.`,
+      );
+      return;
+    }
+
+    setBellPairs(generatedPairs);
+    setCandidatePairs((current) => mergeAnglePairs(current, generatedPairs));
+    setAppliedBellSettings(
+      angleSettingsKey(bellAliceAngles, bellBobAngles),
+    );
+    setSetupNotice(
+      `Generated ${generatedPairs.length} Bell-test angle combinations.`,
+    );
+  };
+
+  const addKeyPair = () => {
+    if (configurationLocked) return;
+    const pair = { alice: newKeyAliceAngle, bob: newKeyBobAngle };
+    if (
+      bellPairs.some(
+        (bellPair) => anglePairKey(bellPair) === anglePairKey(pair),
+      )
+    ) {
+      setSetupNotice(
+        `Cannot add (${formatAngle(pair.alice)}, ${formatAngle(pair.bob)}) to key generation because it is already assigned to the Bell-test pool.`,
+      );
+      return;
+    }
+    if (
+      keyPairs.some(
+        (keyPair) => anglePairKey(keyPair) === anglePairKey(pair),
+      )
+    ) {
+      setSetupNotice(
+        `(${formatAngle(pair.alice)}, ${formatAngle(pair.bob)}) is already in the key-generation pool.`,
+      );
+      return;
+    }
+    setKeyPairs((current) => mergeAnglePairs(current, [pair]));
+    setCandidatePairs((current) => mergeAnglePairs(current, [pair]));
+    setSetupNotice(
+      `Added (${formatAngle(pair.alice)}, ${formatAngle(pair.bob)}) to key generation.`,
+    );
+  };
+
+  const removeBellPair = (pair: AnglePair) => {
+    if (configurationLocked) return;
+    setBellPairs((current) =>
+      current.filter(
+        (candidate) => anglePairKey(candidate) !== anglePairKey(pair),
+      ),
+    );
+    setSetupNotice(
+      `(${formatAngle(pair.alice)}, ${formatAngle(pair.bob)}) moved to the discard pool.`,
+    );
+  };
+
+  const removeKeyPair = (pair: AnglePair) => {
+    if (configurationLocked) return;
+    setKeyPairs((current) =>
+      current.filter(
+        (candidate) => anglePairKey(candidate) !== anglePairKey(pair),
+      ),
+    );
+    setSetupNotice(
+      `(${formatAngle(pair.alice)}, ${formatAngle(pair.bob)}) moved to the discard pool.`,
+    );
+  };
+
   const launchNextPair = useCallback(async () => {
     if (!runningRef.current) return;
     if (iterationRef.current >= ITERATION_LIMIT) {
@@ -250,8 +776,25 @@ export default function QKDSimulator() {
       return;
     }
 
-    const lockedAliceBasis = aliceBasisRef.current;
-    const lockedBobBasis = bobBasisRef.current;
+    const availablePairs = candidatePairsRef.current;
+    if (availablePairs.length === 0) {
+      runningRef.current = false;
+      setIsRunning(false);
+      setStatus("Error · no angle combinations are configured");
+      return;
+    }
+    const lockedAliceAngle = normalizeAngle(aliceAngleRef.current);
+    const lockedBobAngle = normalizeAngle(bobAngleRef.current);
+    const selectedPair = { alice: lockedAliceAngle, bob: lockedBobAngle };
+    const selectedPool = bellPairsRef.current.some(
+      (pair) => anglePairKey(pair) === anglePairKey(selectedPair),
+    )
+      ? "bell"
+      : keyPairsRef.current.some(
+            (pair) => anglePairKey(pair) === anglePairKey(selectedPair),
+          )
+        ? "key"
+        : "discard";
     const lockedMode = modeRef.current;
     const lockedEve = eveRef.current;
     try {
@@ -262,9 +805,9 @@ export default function QKDSimulator() {
 
       const [randomAlice, randomRelation, randomBob, randomAliceVisual, randomBobVisual] =
         samples;
-      const outcomes = measureEntangledPair(
-        lockedAliceBasis,
-        lockedBobBasis,
+      const outcomes = measureEntangledPairAtAngles(
+        (lockedAliceAngle * Math.PI) / 180,
+        (lockedBobAngle * Math.PI) / 180,
         lockedMode,
         randomAlice,
         randomRelation,
@@ -272,15 +815,21 @@ export default function QKDSimulator() {
       const iteration = iterationRef.current + 1;
       iterationRef.current = iteration;
       const eveRandom = lockedEve ? samples[5] : undefined;
-      const eveAngle = eveRandom === undefined ? undefined : eveRandom * Math.PI;
+      const eveAngle =
+        eveRandom === undefined ? undefined : eveRandom * 2 * Math.PI;
       const bobRaw =
         eveAngle === undefined
           ? outcomes.bobRaw
-          : measureReplacementPhoton(eveAngle, lockedBobBasis, randomBob);
+          : measureReplacementPhoton(
+              eveAngle,
+              (lockedBobAngle * Math.PI) / 180,
+              randomBob,
+            );
       const pair: ActivePair = {
         iteration,
-        aliceBasis: lockedAliceBasis,
-        bobBasis: lockedBobBasis,
+        aliceAngle: lockedAliceAngle,
+        bobAngle: lockedBobAngle,
+        pool: selectedPool,
         mode: lockedMode,
         eveIntercepted: lockedEve,
         aliceBit: outcomes.alice,
@@ -291,8 +840,9 @@ export default function QKDSimulator() {
         bobRandom: randomBob,
         eveRandom,
         eveAngle,
-        aliceVisualAngle: randomAliceVisual * 180,
-        bobVisualAngle: (eveAngle ?? randomBobVisual * Math.PI) * (180 / Math.PI),
+        aliceVisualAngle: randomAliceVisual * 360,
+        bobVisualAngle:
+          (eveAngle ?? randomBobVisual * 2 * Math.PI) * (180 / Math.PI),
         phase: "traveling",
         aliceMeasured: false,
       };
@@ -348,8 +898,9 @@ export default function QKDSimulator() {
         if (!measured || measured.iteration !== iteration) return;
         const record: MeasurementRecord = {
           iteration,
-          aliceBasis: measured.aliceBasis,
-          bobBasis: measured.bobBasis,
+          aliceAngle: measured.aliceAngle,
+          bobAngle: measured.bobAngle,
+          pool: measured.pool,
           mode: measured.mode,
           aliceBit: measured.aliceBit,
           bobRaw: measured.bobRaw,
@@ -422,6 +973,46 @@ export default function QKDSimulator() {
       return;
     }
 
+    if (bellAliceAngles.length < 2 || bellBobAngles.length < 2) {
+      const message =
+        "Bell test cannot be performed without a minimum of two angles for Alice and Bob.";
+      setSetupNotice(message);
+      setStatus(message);
+      return;
+    }
+    if (bellAliceAngles.length !== bellBobAngles.length) {
+      const message =
+        "Select the same number of analyzer angles for Alice and Bob before starting the Bell test.";
+      setSetupNotice(message);
+      setStatus(message);
+      return;
+    }
+    if (
+      appliedBellSettings !==
+      angleSettingsKey(bellAliceAngles, bellBobAngles)
+    ) {
+      const message =
+        "Generate the Bell-test combinations after changing the selected angles.";
+      setSetupNotice(message);
+      setStatus(message);
+      return;
+    }
+    if (!hasCompleteChshQuartet(bellPairs)) {
+      const message =
+        "Bell test requires a complete 2×2 set of analyzer-angle combinations. Restore or generate the missing pairs.";
+      setSetupNotice(message);
+      setStatus(message);
+      return;
+    }
+    if (candidatePairs.length === 0) {
+      const message =
+        "Add at least one key-generation or Bell-test angle combination before starting.";
+      setSetupNotice(message);
+      setStatus(message);
+      return;
+    }
+
+    setSetupNotice("");
     startingRef.current = true;
     setIsStarting(true);
     setStatus("Initializing environmental randomness…");
@@ -480,6 +1071,7 @@ export default function QKDSimulator() {
     setRandomness(null);
     setPrngOutput("Awaiting first sample");
     setStatus("Ready");
+    setSetupNotice("");
     setCopyStatus("");
     engineRef.current = null;
   };
@@ -507,7 +1099,7 @@ export default function QKDSimulator() {
       if (!comparingRef.current) return;
       compared.push({
         ...result,
-        status: result.aliceBasis === result.bobBasis ? "Kept" : "Discarded",
+        status: result.pool,
       });
       setComparisonRows([...compared]);
       await new Promise<void>((resolve) => schedule(resolve, 55));
@@ -515,85 +1107,40 @@ export default function QKDSimulator() {
 
     comparingRef.current = false;
     setIsComparing(false);
-    setStatus(`Comparison complete · ${compared.filter((row) => row.status === "Kept").length} sifted bits`);
+    setStatus(
+      `Comparison complete · ${compared.filter((row) => row.status === "key").length} key measurements · ${compared.filter((row) => row.status === "bell").length} Bell-test measurements`,
+    );
   };
 
-  const checkSecurity = async () => {
+  const checkSecurity = () => {
     if (security || isComparing || comparingRef.current || comparisonRows.length === 0) {
       return;
     }
-    const sifted = comparisonRows.filter((row) => row.status === "Kept");
-    const count =
-      sifted.length < 2
-        ? 0
-        : Math.min(
-            sifted.length - 1,
-            Math.max(1, Math.round((sifted.length * samplePercent) / 100)),
-          );
-    if (count === 0) {
-      setSecurity({
-        sampled: 0,
-        mismatches: 0,
-        qber: 0,
-        threshold: qberThreshold,
-        passed: false,
-        sampleIterations: [],
-        message:
-          "Insufficient sifted bits for eavesdropping verification. Run a longer transmission before retaining a key.",
-      });
-      setStatus("Security check unavailable · insufficient sifted bits");
-      return;
-    }
-
-    const engine = engineRef.current;
-    if (!engine) {
-      setStatus("Error · randomness engine unavailable for security sampling");
-      return;
-    }
-
-    try {
-      const indices = sifted.map((_, index) => index);
-      for (let index = indices.length - 1; index > 0; index -= 1) {
-        const random = await engine.next();
-        const swapIndex = Math.floor(random * (index + 1));
-        [indices[index], indices[swapIndex]] = [indices[swapIndex], indices[index]];
-      }
-      const selected = indices
-        .slice(0, count)
-        .map((index) => sifted[index])
-        .sort((left, right) => left.iteration - right.iteration);
-      const mismatches = selected.filter(
-        (row) => row.aliceBit !== row.bobCorrected,
-      ).length;
-      const qber = (mismatches / selected.length) * 100;
-      const passed = qber <= qberThreshold;
-      setSecurity({
-        sampled: selected.length,
-        mismatches,
-        qber,
-        threshold: qberThreshold,
-        passed,
-        sampleIterations: selected.map((row) => row.iteration),
-        message: passed
-          ? "No significant eavesdropping detected."
-          : "Possible eavesdropping detected! The transmission may have been compromised.",
-      });
-      setPrngOutput(engine.currentOutput);
-      setStatus(passed ? "Security check passed" : "Security check failed · preliminary key discarded");
-    } catch (error) {
-      setStatus(
-        error instanceof Error
-          ? `Error · security check failed: ${error.message}`
-          : "Error · security sampling failed",
-      );
-    }
+    const result = calculateChshResult(results, bellPairs);
+    setSecurity(result);
+    setStatus(
+      result.passed
+        ? `CHSH Bell test passed · S = ${result.chsh?.toFixed(3)}`
+        : result.chsh === null
+          ? "CHSH Bell test unavailable · insufficient measurements"
+          : `CHSH Bell test failed · S = ${result.chsh.toFixed(3)}`,
+    );
   };
 
-  const siftedRows = comparisonRows.filter((row) => row.status === "Kept");
-  const sampleIterations = new Set(security?.sampleIterations ?? []);
+  const siftedRows = comparisonRows.filter((row) => row.status === "key");
+  const bellTestRows = comparisonRows.filter((row) => row.status === "bell");
+  const discardedPairs = candidatePairs.filter(
+    (pair) =>
+      !bellPairs.some(
+        (bellPair) => anglePairKey(bellPair) === anglePairKey(pair),
+      ) &&
+      !keyPairs.some(
+        (keyPair) => anglePairKey(keyPair) === anglePairKey(pair),
+      ),
+  );
   const remainingRows =
     security?.passed
-      ? siftedRows.filter((row) => !sampleIterations.has(row.iteration))
+      ? siftedRows
       : [];
   const aliceKey = remainingRows.map((row) => row.aliceBit);
   const bobKey = remainingRows.map((row) => row.bobCorrected);
@@ -603,7 +1150,6 @@ export default function QKDSimulator() {
     !isComparing &&
     results.length > 0 &&
     comparisonRows.length === results.length;
-  const qber = security?.qber ?? 0;
   const progress = (results.length / ITERATION_LIMIT) * 100;
   const currentAngle = (party: "alice" | "bob") => {
     if (!activePair) return "—";
@@ -611,7 +1157,10 @@ export default function QKDSimulator() {
       party === "alice"
         ? activePair.aliceVisualAngle
         : activePair.bobVisualAngle;
-    return `${((base + elapsed * (party === "alice" ? 0.045 : -0.045)) % 180).toFixed(1)}°`;
+    const rotation = normalizeAngle(
+      base + elapsed * (party === "alice" ? 0.045 : -0.045),
+    );
+    return `${rotation.toFixed(1)}°`;
   };
   const currentRandom = (party: "alice" | "bob") => {
     if (!activePair) return "—";
@@ -628,13 +1177,6 @@ export default function QKDSimulator() {
     schedule(() => setCopyStatus(""), 2_500);
   };
 
-  const toggleBasis = (party: "alice" | "bob") => {
-    const setter = party === "alice" ? setAliceBasis : setBobBasis;
-    setter((current) =>
-      current === "rectilinear" ? "diagonal" : "rectilinear",
-    );
-  };
-
   return (
     <main className="lab-shell">
       <header className="topbar">
@@ -647,7 +1189,7 @@ export default function QKDSimulator() {
         </a>
         <div className="topbar-right">
           <span className="live-indicator"><i />SIMULATOR ONLINE</span>
-          <span className="version-tag">v1.02</span>
+          <span className="version-tag">v1.10</span>
         </div>
       </header>
 
@@ -655,25 +1197,198 @@ export default function QKDSimulator() {
         <div>
           <div className="eyebrow">ARTUR EKERT · 1991</div>
           <h1>Quantum Key Distribution <em>Simulator</em></h1>
-          <p>Transmit entangled photon pairs, compare measurement bases, and test the sifted key for interception.</p>
+          <p>Choose Bell-test and key-generation angle pools before transmitting entangled photon pairs.</p>
         </div>
         <div className="mode-control">
           <div className="micro-label">PAIR CORRELATION</div>
           <div className="segmented-control" role="group" aria-label="Entanglement mode">
-            <button type="button" className={mode === "correlated" ? "selected" : ""} onClick={() => setMode("correlated")}>
+            <button type="button" className={mode === "correlated" ? "selected" : ""} onClick={() => setMode("correlated")} disabled={configurationLocked}>
               <span className="mode-symbol">↗↗</span> CORRELATED
             </button>
-            <button type="button" className={mode === "anticorrelated" ? "selected" : ""} onClick={() => setMode("anticorrelated")}>
+            <button type="button" className={mode === "anticorrelated" ? "selected" : ""} onClick={() => setMode("anticorrelated")} disabled={configurationLocked}>
               <span className="mode-symbol">↗↙</span> ANTICORRELATED
             </button>
           </div>
         </div>
       </section>
 
+      <section className="instrument-panel angle-pools-panel" aria-labelledby="angle-pools-title">
+        <div className="panel-heading">
+          <div>
+            <span className="section-index">01 / EXPERIMENT CONFIGURATION</span>
+            <h2 id="angle-pools-title">Measurement angle pools</h2>
+          </div>
+          <span className="pool-lock-note">
+            {configurationLocked ? "LOCKED FOR CURRENT RUN" : "SET BEFORE START"}
+          </span>
+        </div>
+        <p className="pool-intro">
+          Bell-test and key-generation pairs are separate. Any generated pair in neither pool is measured as discard.
+          360° is equivalent to 0°, so each physical setting appears once.
+        </p>
+        <section className="bell-angle-settings" aria-labelledby="bell-angle-settings-title">
+          <div className="pool-card-heading">
+            <div>
+              <span className="section-index">BELL TEST SETTINGS</span>
+              <h3 id="bell-angle-settings-title">Choose Alice and Bob angles</h3>
+            </div>
+          </div>
+          <p className="pool-help">
+            Select at least two settings for each party, with equal counts. Every Alice × Bob combination is generated.
+          </p>
+          <div className="pool-angle-editors">
+            {([
+              ["alice", "Alice", bellAliceAngles],
+              ["bob", "Bob", bellBobAngles],
+            ] as const).map(([party, label, selectedAngles]) => (
+              <fieldset className="angle-choice-group" key={party}>
+                <legend>{label} angles · {selectedAngles.length} selected</legend>
+                <div className="angle-choice-list">
+                  {ANALYZER_ANGLES.map((angle) => (
+                    <button
+                      key={angle}
+                      type="button"
+                      className={`angle-chip ${selectedAngles.includes(angle) ? "selected" : ""}`}
+                      aria-pressed={selectedAngles.includes(angle)}
+                      disabled={configurationLocked}
+                      onClick={() => toggleBellAngle(party, angle)}
+                    >
+                      {formatAngle(angle)}
+                    </button>
+                  ))}
+                </div>
+              </fieldset>
+            ))}
+          </div>
+        </section>
+        <button
+          className="action-button pool-generate-button"
+          type="button"
+          onClick={generateBellPairs}
+          disabled={configurationLocked}
+        >
+          GENERATE BELL-TEST PAIRS
+        </button>
+        <div className="angle-pool-panels">
+          <section className="angle-pool-card key-pool-card" aria-labelledby="key-pool-title">
+            <div className="pool-card-heading">
+              <div>
+                <span className="section-index">KEY GENERATION</span>
+                <h3 id="key-pool-title">Key angle combinations</h3>
+              </div>
+              <span className="pool-count">{keyPairs.length} PAIRS</span>
+            </div>
+            <p className="pool-help">
+              The default pool pairs matching settings (0°,0°), (22.5°,22.5°), (45°,45°), and so on. Add or remove pairs as needed.
+            </p>
+            <div className="key-pair-editor">
+              <label>
+                ALICE
+                <select
+                  aria-label="Alice angle for a key pair"
+                  value={newKeyAliceAngle}
+                  disabled={configurationLocked}
+                  onChange={(event) => setNewKeyAliceAngle(Number(event.target.value))}
+                >
+                  {ANALYZER_ANGLES.map((angle) => (
+                    <option key={angle} value={angle}>{formatAngle(angle)}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                BOB
+                <select
+                  aria-label="Bob angle for a key pair"
+                  value={newKeyBobAngle}
+                  disabled={configurationLocked}
+                  onChange={(event) => setNewKeyBobAngle(Number(event.target.value))}
+                >
+                  {ANALYZER_ANGLES.map((angle) => (
+                    <option key={angle} value={angle}>{formatAngle(angle)}</option>
+                  ))}
+                </select>
+              </label>
+              <button
+                className="action-button"
+                type="button"
+                onClick={addKeyPair}
+                disabled={configurationLocked}
+              >
+                ADD KEY PAIR
+              </button>
+            </div>
+            <div className="pool-pair-list" aria-label="Key-generation angle pairs">
+              {keyPairs.length ? keyPairs.map((pair) => (
+                <div className="pool-pair-row" key={anglePairKey(pair)}>
+                  <span><b>A</b> {formatAngle(pair.alice)} <i>×</i> <b>B</b> {formatAngle(pair.bob)}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove key-generation pair Alice ${formatAngle(pair.alice)}, Bob ${formatAngle(pair.bob)}`}
+                    disabled={configurationLocked}
+                    onClick={() => removeKeyPair(pair)}
+                  >
+                    REMOVE
+                  </button>
+                </div>
+              )) : <p className="pool-empty">No key-generation pairs; only Bell-test results will be collected.</p>}
+            </div>
+          </section>
+
+          <section className="angle-pool-card bell-pool-card" aria-labelledby="bell-pool-title">
+            <div className="pool-card-heading">
+              <div>
+                <span className="section-index">BELL TEST</span>
+                <h3 id="bell-pool-title">Bell-test angle pairs</h3>
+              </div>
+              <span className="pool-count">{bellPairs.length} PAIRS</span>
+            </div>
+            <p className="pool-help">
+              Generated from the selected Alice and Bob settings. Remove any pair to move it to discard.
+            </p>
+            <div className="pool-pair-list" aria-label="Bell-test angle pairs">
+              {bellPairs.length ? bellPairs.map((pair) => (
+                <div className="pool-pair-row" key={anglePairKey(pair)}>
+                  <span><b>A</b> {formatAngle(pair.alice)} <i>×</i> <b>B</b> {formatAngle(pair.bob)}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove Bell-test pair Alice ${formatAngle(pair.alice)}, Bob ${formatAngle(pair.bob)}`}
+                    disabled={configurationLocked}
+                    onClick={() => removeBellPair(pair)}
+                  >
+                    REMOVE
+                  </button>
+                </div>
+              )) : <p className="pool-empty">No Bell-test pairs. Generate a valid pool before starting.</p>}
+            </div>
+          </section>
+        </div>
+        <details className="discard-pool" aria-labelledby="discard-pool-title">
+          <summary className="pool-card-heading discard-pool-summary">
+            <div>
+              <span className="section-index">DISCARD</span>
+              <h3 id="discard-pool-title">Unassigned combinations</h3>
+            </div>
+            <span className="pool-count">{discardedPairs.length} PAIRS</span>
+          </summary>
+          {discardedPairs.length ? (
+            <div className="discard-pair-list">
+              {discardedPairs.map((pair) => (
+                <span key={anglePairKey(pair)}>
+                  A {formatAngle(pair.alice)} × B {formatAngle(pair.bob)}
+                </span>
+              ))}
+            </div>
+          ) : <p className="pool-empty">No generated combinations are currently assigned to discard.</p>}
+        </details>
+        <p className="pool-notice" role="status" aria-live="polite">
+          {setupNotice || "A pair cannot belong to both Bell-test and key-generation pools."}
+        </p>
+      </section>
+
       <section className="instrument-panel">
         <div className="panel-heading">
           <div>
-            <span className="section-index">01 / SETUP</span>
+            <span className="section-index">02 / TRANSMISSION</span>
             <h2>Optical bench</h2>
           </div>
           <div className="bench-legend">
@@ -721,18 +1436,15 @@ export default function QKDSimulator() {
             <path d="M 250 174 V 248 H 314 M 710 174 V 248 H 776" className="branch-rail" />
 
             <rect x="212" y="136" width="76" height="76" rx="9" className="analyzer-housing alice-housing" />
-            <foreignObject x="229" y="153" width="42" height="42">
-              <button
-                className="in-bench-switch alice-bench-switch"
-                type="button"
-                onClick={() => toggleBasis("alice")}
-                aria-label={`Alice basis: ${basisLabel(aliceBasis)}. Click to switch basis.`}
-                title={`Alice ${basisLabel(aliceBasis)} analyzer · click to switch`}
-              >
-                <span className={`in-bench-axis ${aliceBasis}`}><i /><b /></span>
-              </button>
+            <foreignObject x="215" y="139" width="70" height="70">
+              <AnalyzerDial
+                party="alice"
+                angle={aliceAngle}
+                onAngleChange={setAliceAngle}
+                disabled={isComparing || !!security}
+              />
             </foreignObject>
-            <text x="250" y="230" textAnchor="middle" className="basis-label-svg">{aliceBasis === "rectilinear" ? "RECTILINEAR +" : "DIAGONAL ×"}</text>
+            <text x="250" y="230" textAnchor="middle" className="basis-label-svg">{formatAngle(aliceAngle)}</text>
             <text x="250" y="278" textAnchor="middle" className="apparatus-label">PBS</text>
             <text x="250" y="295" textAnchor="middle" className="apparatus-caption">BEAM SPLITTER</text>
             <circle cx="314" cy="100" r="13" className={`detector detector-a0 ${activePair?.aliceMeasured && activePair.aliceBit === 0 ? "activated" : ""}`} />
@@ -741,18 +1453,15 @@ export default function QKDSimulator() {
             <text x="314" y="277" textAnchor="middle" className="detector-label">D₁</text>
 
             <rect x="672" y="136" width="76" height="76" rx="9" className="analyzer-housing bob-housing" />
-            <foreignObject x="689" y="153" width="42" height="42">
-              <button
-                className="in-bench-switch bob-bench-switch"
-                type="button"
-                onClick={() => toggleBasis("bob")}
-                aria-label={`Bob basis: ${basisLabel(bobBasis)}. Click to switch basis.`}
-                title={`Bob ${basisLabel(bobBasis)} analyzer · click to switch`}
-              >
-                <span className={`in-bench-axis ${bobBasis}`}><i /><b /></span>
-              </button>
+            <foreignObject x="675" y="139" width="70" height="70">
+              <AnalyzerDial
+                party="bob"
+                angle={bobAngle}
+                onAngleChange={setBobAngle}
+                disabled={isComparing || !!security}
+              />
             </foreignObject>
-            <text x="710" y="230" textAnchor="middle" className="basis-label-svg">{bobBasis === "rectilinear" ? "RECTILINEAR +" : "DIAGONAL ×"}</text>
+            <text x="710" y="230" textAnchor="middle" className="basis-label-svg">{formatAngle(bobAngle)}</text>
             <text x="710" y="278" textAnchor="middle" className="apparatus-label">ANALYZER</text>
             <text x="710" y="295" textAnchor="middle" className="apparatus-caption">POLARIZATION</text>
             <circle cx="776" cy="100" r="13" className={`detector detector-b0 ${activePair?.phase === "measured" && activePair.bobRaw === 0 ? "activated" : ""}`} />
@@ -875,16 +1584,16 @@ export default function QKDSimulator() {
       <section className="stats-grid" aria-label="Simulation statistics">
         <div className="stat-card"><span className="stat-label">PHOTON PAIRS</span><strong>{results.length.toString().padStart(3, "0")}<small> / 256</small></strong><span className="stat-detail">fully measured</span></div>
         <div className="stat-card"><span className="stat-label">EVE INTERCEPTED</span><strong>{results.filter((result) => result.eveIntercepted).length.toString().padStart(3, "0")}</strong><span className="stat-detail">replacement photons sent</span></div>
-        <div className="stat-card"><span className="stat-label">COMPARISON</span><strong className="cyan-number">{comparisonRows.length.toString().padStart(3, "0")}</strong><span className="stat-detail">of {results.length} records sifted</span></div>
-        <div className="stat-card"><span className="stat-label">SIFTED BITS</span><strong>{siftedRows.length.toString().padStart(3, "0")}</strong><span className="stat-detail">same-basis measurements</span></div>
+        <div className="stat-card"><span className="stat-label">COMPARISON</span><strong className="cyan-number">{comparisonRows.length.toString().padStart(3, "0")}</strong><span className="stat-detail">{bellTestRows.length} Bell-test measurements</span></div>
+        <div className="stat-card"><span className="stat-label">KEY MEASUREMENTS</span><strong>{siftedRows.length.toString().padStart(3, "0")}</strong><span className="stat-detail">from the key-generation pool</span></div>
       </section>
 
       <section className="data-grid">
         <div className="instrument-panel results-panel">
           <div className="panel-heading results-heading">
             <div>
-              <span className="section-index">02 / MEASUREMENT COMPARISON</span>
-              <h2>Basis sift <span>{comparisonRows.length} / {results.length}</span></h2>
+              <span className="section-index">03 / MEASUREMENT COMPARISON</span>
+              <h2>Measurement assignment <span>{comparisonRows.length} / {results.length}</span></h2>
             </div>
             <button
               className="action-button"
@@ -897,26 +1606,30 @@ export default function QKDSimulator() {
           </div>
           <div className="table-wrap">
             <table>
-              <thead><tr><th>ITERATION</th><th>A BASIS</th><th>A BIT</th><th>B BASIS</th><th>B BIT</th><th>STATUS</th></tr></thead>
+              <thead><tr><th>ITERATION</th><th>A ANGLE</th><th>A BIT</th><th>B ANGLE</th><th>B BIT</th><th>POOL</th></tr></thead>
               <tbody>
                 {comparisonRows.length === 0 ? (
                   <tr className="empty-row"><td colSpan={6}><span className="empty-icon">⌁</span><strong>No measurement results compared yet. Click Compare to begin.</strong><small>{results.length ? `${results.length} completed measurement records are ready.` : "Run a transmission to collect measurement records."}</small></td></tr>
                 ) : (
                   comparisonRows.map((row) => {
-                    const isRevealed = sampleIterations.has(row.iteration);
-                    const rowStatus = isRevealed ? "Revealed" : row.status;
+                    const rowStatus =
+                      row.status === "bell"
+                        ? "Bell test"
+                        : row.status === "key"
+                          ? "Key"
+                          : "Discard";
                     return (
                       <tr
-                        className={`result-row ${isRevealed ? "row-revealed" : row.status === "Kept" ? "row-kept" : "row-discarded"}`}
+                        className={`result-row ${row.status === "bell" ? "row-bell-test" : row.status === "key" ? "row-kept" : "row-discarded"}`}
                         key={row.iteration}
                       >
                         <td className="mono">{row.iteration.toString().padStart(3, "0")}</td>
-                        <td className="basis-cell">{basisText(row.aliceBasis).name}<small>{basisText(row.aliceBasis).angles}</small></td>
+                        <td className="basis-cell">{formatAngle(row.aliceAngle)}<small>ANALYZER</small></td>
                         <td className="bit-cell">{row.aliceBit}</td>
-                        <td className="basis-cell">{basisText(row.bobBasis).name}<small>{basisText(row.bobBasis).angles}</small></td>
-                        <td className="bit-cell">{row.bobCorrected}</td>
+                        <td className="basis-cell">{formatAngle(row.bobAngle)}<small>ANALYZER</small></td>
+                        <td className="bit-cell">{row.pool === "key" ? row.bobCorrected : row.bobRaw}</td>
                         <td>
-                          <span className={`row-status ${isRevealed ? "revealed" : row.status === "Kept" ? "kept" : "discarded"}`}>{rowStatus}</span>
+                          <span className={`row-status ${row.status === "bell" ? "bell-test" : row.status === "key" ? "kept" : "discarded"}`}>{rowStatus}</span>
                         </td>
                       </tr>
                     );
@@ -927,54 +1640,70 @@ export default function QKDSimulator() {
             </table>
           </div>
           <div className="table-footer">
-            <span>ONLY MATCHING BASES ARE RETAINED</span>
-            <span>BOB'S DISPLAYED BIT IS MODE-CORRECTED</span>
+            <span>BELL-TEST PAIRS ARE NEVER KEY PAIRS</span>
+            <span>KEY POOL USES MODE-CORRECTED BOB BITS</span>
           </div>
         </div>
 
         <aside className="instrument-panel security-panel">
           <div className="panel-heading">
-            <div><span className="section-index">03 / CHANNEL CHECK</span><h2>Security verification</h2></div>
-            <span className={`security-badge ${security ? security.sampled === 0 ? "insufficient" : security.passed ? "passed" : "failed" : ""}`}>
-              <i /> {security ? security.sampled === 0 ? "INSUFFICIENT" : security.passed ? "PASSED" : "FAILED" : "PENDING"}
+            <div><span className="section-index">04 / BELL VERIFICATION</span><h2>CHSH Bell test</h2></div>
+            <span className={`security-badge ${security ? security.chsh === null ? "insufficient" : security.passed ? "passed" : "failed" : ""}`}>
+              <i /> {security ? security.chsh === null ? "INSUFFICIENT" : security.passed ? "VIOLATION" : "NO VIOLATION" : "PENDING"}
             </span>
-          </div>
-          <div className="security-settings">
-            <label>
-              SAMPLE SIZE
-              <span><input type="number" min="1" max="90" value={samplePercent} onChange={(event) => setSamplePercent(Math.min(90, Math.max(1, Number(event.target.value) || 1)))} disabled={!!security || !comparisonComplete} /> % of sifted bits</span>
-            </label>
-            <label>
-              QBER THRESHOLD
-              <span><input type="number" min="0" max="100" value={qberThreshold} onChange={(event) => setQberThreshold(Math.min(100, Math.max(0, Number(event.target.value) || 0)))} disabled={!!security || !comparisonComplete} /> % max</span>
-            </label>
           </div>
           <button
             className="action-button security-action"
             type="button"
             onClick={() => void checkSecurity()}
             disabled={!comparisonComplete || !!security || isComparing}
-            title={!comparisonComplete ? "Complete Compare before checking the channel." : "Reveal a random sample and estimate the QBER."}
+            title={!comparisonComplete ? "Compare the measurement assignments before running CHSH." : "Calculate empirical correlations and the CHSH S value."}
           >
-            CHECK FOR EAVESDROPPING
+            RUN CHSH BELL TEST
           </button>
-          {!comparisonComplete && <p className="stage-hint">Available after all stored measurements have been compared.</p>}
+          {!comparisonComplete && <p className="stage-hint">Compare the collected measurements to assign Bell, key, and discard results before calculating CHSH.</p>}
           {security && (
-            <div className={`security-result ${security.sampled === 0 ? "insufficient" : security.passed ? "passed" : "failed"}`}>
+            <div className={`security-result ${security.chsh === null ? "insufficient" : security.passed ? "passed" : "failed"}`}>
               <div className="security-message">{security.message}</div>
-              <div className="qber-meter">
-                <div><span>QBER</span><strong>{security.sampled ? `${security.qber.toFixed(1)}%` : "—"}</strong></div>
-                <div className="qber-track"><span style={{ width: `${Math.min(100, qber)}%` }} /><i style={{ left: `${security.threshold}%` }} /></div>
-                <small>Allowed threshold · {security.threshold}%</small>
+              <div className="chsh-summary">
+                <span>CHSH BELL PARAMETER · S</span>
+                <strong>{security.chsh === null ? "—" : security.chsh.toFixed(3)}</strong>
+                <small>Classical bound 2 · quantum limit 2.828</small>
+                {security.standardError !== null && (
+                  <small>Approx. 95% interval · ±{(1.96 * security.standardError).toFixed(3)}</small>
+                )}
               </div>
               <div className="security-stats">
-                <div><span>SIFTED BITS</span><strong>{siftedRows.length}</strong></div>
-                <div><span>SAMPLED</span><strong>{security.sampled}</strong></div>
-                <div><span>MISMATCHES</span><strong>{security.mismatches}</strong></div>
+                <div><span>BELL SAMPLES</span><strong>{security.bellSamples}</strong></div>
+                <div><span>CHSH QUARTETS</span><strong>{security.quartetsConfigured}</strong></div>
+                <div><span>KEY SAMPLES</span><strong>{siftedRows.length}</strong></div>
               </div>
-              {security.passed && <p className="sample-note">Sampled bits ({security.sampleIterations.length}) are revealed and excluded from the final key.</p>}
-              {!security.passed && security.sampled > 0 && <p className="warning-note">Preliminary key discarded. Start a new transmission before attempting to retain a key.</p>}
-              {security.sampled === 0 && <p className="warning-note">Add more matching-basis measurements and compare again in a new transmission. No security conclusion was reached.</p>}
+              {security.bestQuartet && (
+                <p className="correlation-note">
+                  Best configured quartet: Alice {security.bestQuartet.aliceAngles.map(formatAngle).join(" / ")} · Bob {security.bestQuartet.bobAngles.map(formatAngle).join(" / ")} · CHSH signs {security.bestQuartet.signs.map((sign) => sign > 0 ? "+" : "−").join(" ")}
+                </p>
+              )}
+              {security.correlations.length > 0 && (
+                <div className="correlation-table-wrap">
+                  <table className="correlation-table">
+                    <thead><tr><th>ALICE</th><th>BOB</th><th>E(a,b)</th><th>N</th></tr></thead>
+                    <tbody>
+                      {security.correlations.map((correlation) => (
+                        <tr key={anglePairKey(correlation.pair)}>
+                          <td>{formatAngle(correlation.pair.alice)}</td>
+                          <td>{formatAngle(correlation.pair.bob)}</td>
+                          <td>{correlation.samples ? correlation.value.toFixed(3) : "—"}</td>
+                          <td>{correlation.samples}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              <p className="correlation-note">
+                Empirical E(a,b) uses raw outcomes; correlated mode follows +cos(Δ), anticorrelated mode −cos(Δ). Bell-test samples are excluded from the key.
+              </p>
+              {!security.passed && <p className="warning-note">No final key is available unless the Bell test violates the classical CHSH bound.</p>}
             </div>
           )}
         </aside>
@@ -982,11 +1711,11 @@ export default function QKDSimulator() {
 
       <section className={`instrument-panel key-panel final-key-panel ${security?.passed ? "key-unlocked" : ""}`}>
         <div className="panel-heading">
-          <div><span className="section-index">04 / FINAL SECRET</span><h2>Final key</h2></div>
+          <div><span className="section-index">05 / FINAL SECRET</span><h2>Final key</h2></div>
           <span className={`key-match ${keysMatch ? "match" : ""}`}><i />{security?.passed ? keysMatch ? "KEYS IN SYNC" : "KEY MISMATCH" : "LOCKED"}</span>
         </div>
         {!security ? (
-          <div className="locked-message"><span className="lock-symbol">◇</span><strong>Key generation is locked</strong><small>Compare results and pass the eavesdropping check before revealing the remaining secret bits.</small></div>
+          <div className="locked-message"><span className="lock-symbol">◇</span><strong>Key generation is locked</strong><small>Compare results and observe a CHSH violation before revealing the key-pool bits.</small></div>
         ) : security.passed ? (
           <div className="final-key-content">
             <div className="key-stream-grid">
@@ -995,24 +1724,22 @@ export default function QKDSimulator() {
             </div>
             <div className="key-metrics">
               <div><span>SECRET BITS RETAINED</span><strong>{aliceKey.length}</strong></div>
-              <div><span>SAMPLE REVEALED</span><strong>{security.sampled}</strong></div>
+              <div><span>BELL SAMPLES</span><strong>{security.bellSamples}</strong></div>
               <div><span>AGREEMENT</span><strong>{keysMatch ? "100" : "0"}<small>%</small></strong></div>
             </div>
             <div className="binary-key"><div><span>FINAL KEY · BINARY</span><span>{aliceKey.length} BITS</span></div><code>{finalBits}</code></div>
             <div className="hex-key"><span>HEX</span><code>{toHex(aliceKey)}</code><button type="button" onClick={() => void copyKey()} disabled={!aliceKey.length}>COPY KEY</button></div>
             <div className="copy-status" aria-live="polite">{copyStatus}</div>
-            {aliceKey.length === 0 && <p className="warning-note">The revealed sample leaves no secret bits. Increase the transmission length for a usable key.</p>}
+            {aliceKey.length === 0 && <p className="warning-note">No key-generation measurements were collected in this run.</p>}
           </div>
-        ) : security.sampled === 0 ? (
-          <div className="key-discarded insufficient"><strong>Not enough sifted bits to test</strong><span>No security conclusion or final key is available. Reset and initiate a longer transmission.</span></div>
         ) : (
-          <div className="key-discarded"><strong>Preliminary key discarded</strong><span>Possible channel compromise. No usable final secret is available; reset and initiate a new transmission.</span></div>
+          <div className={`key-discarded ${security.chsh === null ? "insufficient" : ""}`}><strong>{security.chsh === null ? "Insufficient Bell-test measurements" : "Bell test did not violate CHSH"}</strong><span>No usable final secret is available. Adjust the angle pools and run a new transmission.</span></div>
         )}
       </section>
 
       <details className="instrument-panel randomness-panel">
         <summary>
-          <span><span className="section-index">05 / RANDOMNESS AUDIT</span><strong>Environmental seed &amp; PRNG</strong><small>Experimental deterministic randomness · not quantum randomness</small></span>
+          <span><span className="section-index">06 / RANDOMNESS AUDIT</span><strong>Environmental seed &amp; PRNG</strong><small>Experimental deterministic randomness · not quantum randomness</small></span>
           <span className="random-summary">{randomness ? randomness.source.toUpperCase() : "NOT INITIALIZED"}<b>⌄</b></span>
         </summary>
         <div className="randomness-content">

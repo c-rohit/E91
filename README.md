@@ -2,7 +2,8 @@
 
 An interactive Next.js simulator for entanglement-based quantum key
 distribution. It models correlated and anticorrelated Bell-pair measurements,
-basis sifting, and progressive key generation.
+disjoint Bell-test and key-generation angle pools, and progressive key
+generation.
 
 ## Run locally
 
@@ -16,21 +17,26 @@ Open [http://localhost:3000](http://localhost:3000). Use `npm run build` and
 
 ## Simulation notes
 
-- Alice's and Bob's basis and the selected entanglement mode are locked when
-  each pair is generated. Their joint outcomes are sampled before either
-  detection is shown, so the Alice-first animation does not imply
-  instantaneous communication.
-- Matching-basis measurements are kept. In anticorrelated mode Bob's raw bit is
-  inverted before the comparison stage.
+- Configure the Bell-test and key-generation angle pools before starting a
+  run. The default Bell pool uses Alice settings 0°, 90°, and 180° with Bob
+  settings 45°, 135°, and 225°; all cross-pairs are generated. The default key
+  pool contains equal-angle pairs at each unique 22.5° step. A pair cannot
+  belong to both pools, and unassigned generated pairs are discarded.
+- Angle pairs and the correlation mode are locked for each generated
+  measurement. The simulation samples joint outcomes before showing either
+  detection, so the Alice-first animation does not imply instantaneous
+  communication.
+- Correlated measurements use the model correlation `E = +cos(Δ)` and
+  anticorrelated measurements use `E = -cos(Δ)`. Bob's key-pool bit is
+  mode-corrected; Bell-test correlations use the raw outcomes.
 - Eve can be enabled for a transmission. She intercepts Bob's original photon,
-  removes it from the path, and sends a new photon with an independently
-  sampled polarization; Bob measures the replacement with the usual Malus-law
-  probabilities.
+  removes it from the path, and sends a replacement with an independently
+  sampled analyzer-axis direction.
 - Completed measurements remain in a private in-memory result set until the
-  user starts the sequential Compare stage. The QBER check then samples some
-  sifted bits, reveals those test bits, and excludes them from any retained key.
-  An insufficient sample or a QBER over the configured threshold prevents
-  retaining a key.
+  user starts the sequential Compare stage. The table assigns Bell-test, key,
+  or discard status. The CHSH check computes empirical correlations for the
+  Bell pool and compares its S value to the classical bound of 2. A measured
+  violation unlocks only the separate key-pool results.
 - Reset starts a fresh transmission and clears the previous run's temporary
   measurements, comparison, and security-check state.
 - The moving polarization marker is only a visualization; it is not presented
@@ -41,5 +47,6 @@ Open [http://localhost:3000](http://localhost:3000). Use `npm run build` and
   counter-generator seed. If weather retrieval fails, Web Crypto generates a
   fallback seed and the UI labels the source. Neither source is a physical
   quantum random-number generator.
-- This is a statistical educational simulator, not a loophole-free Bell test
+- The displayed CHSH uncertainty is an approximate finite-sample estimate.
+  This is a statistical educational simulator, not a loophole-free Bell test
   or a production key-exchange system.
