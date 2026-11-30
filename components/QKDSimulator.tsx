@@ -21,12 +21,15 @@ import {
 
 const ITERATION_LIMIT = 256;
 const ANALYZER_ANGLE_STEP = 22.5;
+const ANALYZER_ANGLE_PERIOD = 180;
 const ANALYZER_ANGLES = Array.from(
-  { length: 16 },
+  { length: ANALYZER_ANGLE_PERIOD / ANALYZER_ANGLE_STEP },
   (_, index) => index * ANALYZER_ANGLE_STEP,
 );
-const DEFAULT_BELL_ALICE_ANGLES = [0, 90, 180];
-const DEFAULT_BELL_BOB_ANGLES = [45, 135, 225];
+const DEFAULT_BELL_ALICE_ANGLES = [0, 90];
+const DEFAULT_BELL_BOB_ANGLES = [45, 135];
+const MIN_PAIR_DURATION_MS = 1_000;
+const MAX_PAIR_DURATION_MS = 3_060;
 
 interface AnglePair {
   alice: number;
@@ -49,6 +52,7 @@ interface MeasurementRecord {
   randomValues: {
     alice: number;
     relation: number;
+    angleSelection?: [number, number];
     evePolarization?: number;
     bobMeasurement: number;
     visuals: [number, number];
@@ -75,8 +79,10 @@ interface ActivePair {
   bobRandom: number;
   eveRandom?: number;
   eveAngle?: number;
+  angleSelectionSamples?: [number, number];
   aliceVisualAngle: number;
   bobVisualAngle: number;
+  animationScale: number;
   phase: "traveling" | "intercepted" | "replacement" | "measured";
   aliceMeasured: boolean;
 };
@@ -113,7 +119,32 @@ const CHSH_SIGN_PATTERNS: [number, number, number, number][] = [
 ];
 
 function normalizeAngle(angle: number) {
+  return ((angle % ANALYZER_ANGLE_PERIOD) + ANALYZER_ANGLE_PERIOD) %
+    ANALYZER_ANGLE_PERIOD;
+}
+
+function normalizeVisualizationAngle(angle: number) {
   return ((angle % 360) + 360) % 360;
+}
+
+function isValidIterationLimit(value: string) {
+  if (value === "") return true;
+  if (!/^\d+$/.test(value)) return false;
+  const limit = Number(value);
+  return limit >= 1 && limit <= ITERATION_LIMIT;
+}
+
+function iterationTarget(value: string) {
+  return value === "" ? ITERATION_LIMIT : Number(value);
+}
+
+function pairAnimationScale(target: number, eveIntercepted: boolean) {
+  const targetDuration =
+    MAX_PAIR_DURATION_MS -
+    ((target - 1) / (ITERATION_LIMIT - 1)) *
+      (MAX_PAIR_DURATION_MS - MIN_PAIR_DURATION_MS);
+  const nominalDuration = eveIntercepted ? 3_060 : 2_510;
+  return targetDuration / nominalDuration;
 }
 
 function anglePairKey(pair: AnglePair) {
@@ -122,6 +153,15 @@ function anglePairKey(pair: AnglePair) {
 
 function angleSettingsKey(aliceAngles: number[], bobAngles: number[]) {
   return `${aliceAngles.join(",")}|${bobAngles.join(",")}`;
+}
+
+function haveSameAngleSet(aliceAngles: number[], bobAngles: number[]) {
+  const aliceSet = new Set(aliceAngles.map(normalizeAngle));
+  const bobSet = new Set(bobAngles.map(normalizeAngle));
+  return (
+    aliceSet.size === bobSet.size &&
+    [...aliceSet].every((angle) => bobSet.has(angle))
+  );
 }
 
 function formatAngle(angle: number) {
@@ -366,19 +406,29 @@ function PhotonGlyph({
       ? `photon-flight photon-replacement ${active.phase === "replacement" ? "replacement-active" : ""} ${measured ? "photon-paused" : ""}`
       : `photon-flight photon-b ${measured ? "photon-paused" : ""}`;
   const origin = !isAlice && active.eveIntercepted ? 570 : 432;
+  const haloDuration = `${1_200 * active.animationScale}ms`;
 
   if (!isAlice && active.eveIntercepted && active.phase === "traveling") {
     return (
       <g transform="translate(432 174)">
         <g
           className={`photon-flight photon-to-eve ${hovered ? "photon-hovered" : ""}`}
+          style={{
+            animationDuration: `${1_000 * active.animationScale}ms`,
+          }}
           onMouseEnter={() => onHover(party)}
           onMouseLeave={() => onHover(null)}
           tabIndex={0}
           role="img"
           aria-label="Original photon B traveling to Eve"
         >
-          <circle r="19" fill={color} opacity=".13" className="photon-halo" />
+          <circle
+            r="19"
+            fill={color}
+            opacity=".13"
+            className="photon-halo"
+            style={{ animationDuration: haloDuration }}
+          />
           <circle r="8" fill={color} className="photon-core" />
           <text x="0" y="31" textAnchor="middle" className="photon-label">B</text>
         </g>
@@ -390,6 +440,12 @@ function PhotonGlyph({
     <g transform={`translate(${origin} 174)`}>
       <g
         className={`${className} ${hovered ? "photon-hovered" : ""}`}
+        style={{
+          animationDuration: `${
+            (isAlice ? 1_100 : active.eveIntercepted ? 1_150 : 2_000) *
+            active.animationScale
+          }ms`,
+        }}
         onMouseEnter={() => onHover(party)}
         onMouseLeave={() => onHover(null)}
         onFocus={() => onHover(party)}
@@ -398,7 +454,13 @@ function PhotonGlyph({
         role="img"
         aria-label={`${isAlice ? "Photon A" : active.eveIntercepted ? "Eve's replacement photon B" : "Photon B"}, animated polarization visualization`}
       >
-        <circle r="19" fill={color} opacity=".13" className="photon-halo" />
+        <circle
+          r="19"
+          fill={color}
+          opacity=".13"
+          className="photon-halo"
+          style={{ animationDuration: haloDuration }}
+        />
         <circle r="8" fill={color} className="photon-core" />
         <text x="0" y="31" textAnchor="middle" className="photon-label">
           {isAlice ? "A" : "B"}
@@ -430,9 +492,10 @@ function AnalyzerDial({
     const bounds = event.currentTarget.getBoundingClientRect();
     const x = event.clientX - (bounds.left + bounds.width / 2);
     const y = event.clientY - (bounds.top + bounds.height / 2);
-    const degrees = (Math.atan2(y, x) * 180) / Math.PI + 90;
+    const dialDegrees =
+      (((Math.atan2(y, x) * 180) / Math.PI + 90) % 360 + 360) % 360;
     const snapped =
-      Math.round(normalizeAngle(degrees) / ANALYZER_ANGLE_STEP) *
+      Math.round((dialDegrees / 2) / ANALYZER_ANGLE_STEP) *
       ANALYZER_ANGLE_STEP;
     onAngleChange(normalizeAngle(snapped));
   };
@@ -452,7 +515,7 @@ function AnalyzerDial({
         nextAngle = 0;
         break;
       case "End":
-        nextAngle = 360 - ANALYZER_ANGLE_STEP;
+        nextAngle = ANALYZER_ANGLE_PERIOD - ANALYZER_ANGLE_STEP;
         break;
       default:
         return;
@@ -460,9 +523,9 @@ function AnalyzerDial({
     event.preventDefault();
     onAngleChange(nextAngle);
   };
-  const tickMarks = Array.from({ length: 16 }, (_, index) => {
+  const tickMarks = Array.from({ length: ANALYZER_ANGLES.length }, (_, index) => {
     const degrees = index * ANALYZER_ANGLE_STEP;
-    const radians = (degrees * Math.PI) / 180 - Math.PI / 2;
+    const radians = (degrees * 2 * Math.PI) / 180 - Math.PI / 2;
     const major = index % 2 === 0;
     const innerRadius = major ? 37 : 40;
     return {
@@ -472,7 +535,7 @@ function AnalyzerDial({
       x2: 50 + Math.cos(radians) * 45,
       y2: 50 + Math.sin(radians) * 45,
       label:
-        index % 4 === 0
+        major
           ? {
               value: degrees,
               x: 50 + Math.cos(radians) * 31,
@@ -488,7 +551,7 @@ function AnalyzerDial({
       role="slider"
       aria-label={`${title} analyzer angle`}
       aria-valuemin={0}
-      aria-valuemax={360}
+      aria-valuemax={ANALYZER_ANGLE_PERIOD}
       aria-valuenow={angle}
       aria-valuetext={formatAngle(angle)}
       aria-disabled={disabled}
@@ -527,7 +590,7 @@ function AnalyzerDial({
           y1="50"
           x2="50"
           y2="23"
-          transform={`rotate(${angle} 50 50)`}
+          transform={`rotate(${angle * 2} 50 50)`}
         />
         <circle className="dial-hub" cx="50" cy="50" r="3" />
         <circle className="dial-readout" cx="50" cy="58" r="10" />
@@ -585,9 +648,19 @@ export default function QKDSimulator() {
   );
   const [newKeyAliceAngle, setNewKeyAliceAngle] = useState(0);
   const [newKeyBobAngle, setNewKeyBobAngle] = useState(0);
+  const [newBellAliceAngle, setNewBellAliceAngle] = useState(
+    ANALYZER_ANGLES[0],
+  );
+  const [newBellBobAngle, setNewBellBobAngle] = useState(
+    ANALYZER_ANGLES[1],
+  );
   const [setupNotice, setSetupNotice] = useState("");
   const [mode, setMode] = useState<EntanglementMode>("correlated");
+  const [angleSelectionMode, setAngleSelectionMode] = useState<
+    "manual" | "auto"
+  >("manual");
   const [eveEnabled, setEveEnabled] = useState(false);
+  const [iterationLimitValue, setIterationLimitValue] = useState("");
   const [results, setResults] = useState<MeasurementRecord[]>([]);
   const [comparisonRows, setComparisonRows] = useState<ComparisonRow[]>([]);
   const [activePair, setActivePair] = useState<ActivePair | null>(null);
@@ -603,7 +676,9 @@ export default function QKDSimulator() {
   );
   const [elapsed, setElapsed] = useState(0);
   const [copyStatus, setCopyStatus] = useState("");
+  const [isHelpOpen, setIsHelpOpen] = useState(false);
 
+  const helpDialogRef = useRef<HTMLDialogElement>(null);
   const engineRef = useRef<RandomnessEngine | null>(null);
   const runningRef = useRef(false);
   const startingRef = useRef(false);
@@ -616,7 +691,9 @@ export default function QKDSimulator() {
   const keyPairsRef = useRef(keyPairs);
   const candidatePairsRef = useRef(candidatePairs);
   const modeRef = useRef(mode);
+  const angleSelectionModeRef = useRef(angleSelectionMode);
   const eveRef = useRef(eveEnabled);
+  const iterationLimitValueRef = useRef(iterationLimitValue);
   const activeRef = useRef<ActivePair | null>(null);
   const resultsRef = useRef<MeasurementRecord[]>([]);
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
@@ -628,9 +705,25 @@ export default function QKDSimulator() {
   keyPairsRef.current = keyPairs;
   candidatePairsRef.current = candidatePairs;
   modeRef.current = mode;
+  angleSelectionModeRef.current = angleSelectionMode;
   eveRef.current = eveEnabled;
+  iterationLimitValueRef.current = iterationLimitValue;
   activeRef.current = activePair;
   resultsRef.current = results;
+
+  useEffect(() => {
+    if (!isHelpOpen) return;
+    const root = document.documentElement;
+    const body = document.body;
+    const previousRootOverflow = root.style.overflow;
+    const previousBodyOverflow = body.style.overflow;
+    root.style.overflow = "hidden";
+    body.style.overflow = "hidden";
+    return () => {
+      root.style.overflow = previousRootOverflow;
+      body.style.overflow = previousBodyOverflow;
+    };
+  }, [isHelpOpen]);
 
   const schedule = useCallback((callback: () => void, delay: number) => {
     const timer = setTimeout(() => {
@@ -654,6 +747,11 @@ export default function QKDSimulator() {
     comparisonRows.length > 0 ||
     isComparing ||
     !!security;
+  const iterationLimitValid = isValidIterationLimit(iterationLimitValue);
+  const currentIterationTarget = iterationTarget(iterationLimitValue);
+  const canContinue =
+    iterationLimitValid && currentIterationTarget > results.length;
+  const activePairEveEnabled = activePair?.eveIntercepted ?? eveEnabled;
 
   const toggleBellAngle = (party: "alice" | "bob", angle: number) => {
     const setter =
@@ -680,10 +778,24 @@ export default function QKDSimulator() {
       );
       return;
     }
+    if (haveSameAngleSet(bellAliceAngles, bellBobAngles)) {
+      setSetupNotice(
+        "Alice and Bob must select different angle sets; one shared angle is allowed.",
+      );
+      return;
+    }
 
     const generatedPairs = createAnglePairs(bellAliceAngles, bellBobAngles);
+    const keyPairKeys = new Set(keyPairs.map(anglePairKey));
+    const skippedKeyPairs = generatedPairs.filter(
+      (pair) =>
+        normalizeAngle(pair.alice) === normalizeAngle(pair.bob) &&
+        keyPairKeys.has(anglePairKey(pair)),
+    );
+    const skippedKeyPairKeys = new Set(skippedKeyPairs.map(anglePairKey));
     const conflicts = generatedPairs.filter((pair) =>
-      keyPairs.some((keyPair) => anglePairKey(keyPair) === anglePairKey(pair)),
+      keyPairKeys.has(anglePairKey(pair)) &&
+      !skippedKeyPairKeys.has(anglePairKey(pair)),
     );
     if (conflicts.length) {
       setSetupNotice(
@@ -695,13 +807,42 @@ export default function QKDSimulator() {
       return;
     }
 
-    setBellPairs(generatedPairs);
+    const generatedBellPairs = generatedPairs.filter(
+      (pair) => !skippedKeyPairKeys.has(anglePairKey(pair)),
+    );
+    setBellPairs(generatedBellPairs);
     setCandidatePairs((current) => mergeAnglePairs(current, generatedPairs));
     setAppliedBellSettings(
       angleSettingsKey(bellAliceAngles, bellBobAngles),
     );
+    const skippedNotice = skippedKeyPairs.length
+      ? ` Skipped ${skippedKeyPairs.length} matching-angle pair${skippedKeyPairs.length === 1 ? "" : "s"} already assigned to key generation.`
+      : "";
     setSetupNotice(
-      `Generated ${generatedPairs.length} Bell-test angle combinations.`,
+      `Generated ${generatedBellPairs.length} Bell-test angle combinations.${skippedNotice}`,
+    );
+  };
+
+  const addBellPair = () => {
+    if (configurationLocked) return;
+    const pair = { alice: newBellAliceAngle, bob: newBellBobAngle };
+    const pairKey = anglePairKey(pair);
+    if (bellPairs.some((bellPair) => anglePairKey(bellPair) === pairKey)) {
+      setSetupNotice(
+        `(${formatAngle(pair.alice)}, ${formatAngle(pair.bob)}) is already in the Bell-test pool.`,
+      );
+      return;
+    }
+    if (keyPairs.some((keyPair) => anglePairKey(keyPair) === pairKey)) {
+      setSetupNotice(
+        `Cannot add (${formatAngle(pair.alice)}, ${formatAngle(pair.bob)}) to Bell testing because it is already assigned to key generation.`,
+      );
+      return;
+    }
+    setBellPairs((current) => mergeAnglePairs(current, [pair]));
+    setCandidatePairs((current) => mergeAnglePairs(current, [pair]));
+    setSetupNotice(
+      `Added (${formatAngle(pair.alice)}, ${formatAngle(pair.bob)}) to Bell testing.`,
     );
   };
 
@@ -767,6 +908,15 @@ export default function QKDSimulator() {
       setStatus("Transmission complete · 256 pairs");
       return;
     }
+    const target = iterationTarget(iterationLimitValueRef.current);
+    if (iterationRef.current >= target) {
+      runningRef.current = false;
+      setIsRunning(false);
+      setStatus(
+        `Paused at iteration ${iterationRef.current} · raise or clear the target to continue`,
+      );
+      return;
+    }
 
     const engine = engineRef.current;
     if (!engine) {
@@ -783,28 +933,91 @@ export default function QKDSimulator() {
       setStatus("Error · no angle combinations are configured");
       return;
     }
-    const lockedAliceAngle = normalizeAngle(aliceAngleRef.current);
-    const lockedBobAngle = normalizeAngle(bobAngleRef.current);
-    const selectedPair = { alice: lockedAliceAngle, bob: lockedBobAngle };
-    const selectedPool = bellPairsRef.current.some(
-      (pair) => anglePairKey(pair) === anglePairKey(selectedPair),
-    )
-      ? "bell"
-      : keyPairsRef.current.some(
-            (pair) => anglePairKey(pair) === anglePairKey(selectedPair),
-          )
-        ? "key"
-        : "discard";
     const lockedMode = modeRef.current;
     const lockedEve = eveRef.current;
+    const lockedAuto = angleSelectionModeRef.current === "auto";
+    const anglePairs = [...bellPairsRef.current, ...keyPairsRef.current];
+    const allowedAliceAngles = [
+      ...new Set(
+        anglePairs
+          .map((pair) => normalizeAngle(pair.alice))
+          .sort((left, right) => left - right),
+      ),
+    ];
+    const allowedBobAngles = [
+      ...new Set(
+        anglePairs
+          .map((pair) => normalizeAngle(pair.bob))
+          .sort((left, right) => left - right),
+      ),
+    ];
+    if (lockedAuto && (!allowedAliceAngles.length || !allowedBobAngles.length)) {
+      runningRef.current = false;
+      setIsRunning(false);
+      setStatus("Error · no angle settings are available for Auto mode");
+      return;
+    }
+    let lockedAliceAngle = normalizeAngle(aliceAngleRef.current);
+    let lockedBobAngle = normalizeAngle(bobAngleRef.current);
     try {
       const samples = await Promise.all(
-        Array.from({ length: lockedEve ? 6 : 5 }, () => engine.next()),
+        Array.from(
+          { length: 5 + (lockedAuto ? 2 : 0) + (lockedEve ? 1 : 0) },
+          () => engine.next(),
+        ),
       );
       if (!runningRef.current) return;
 
-      const [randomAlice, randomRelation, randomBob, randomAliceVisual, randomBobVisual] =
-        samples;
+      const readSample = (index: number) => {
+        const value = samples[index];
+        if (value === undefined) {
+          throw new Error("A randomness sample is unavailable");
+        }
+        return value;
+      };
+      const randomAlice = readSample(0);
+      const randomRelation = readSample(1);
+      const randomBob = readSample(2);
+      const randomAliceVisual = readSample(3);
+      const randomBobVisual = readSample(4);
+      let angleSelectionSamples: [number, number] | undefined;
+      if (lockedAuto) {
+        const aliceSelectionSample = readSample(5);
+        const bobSelectionSample = readSample(6);
+        lockedAliceAngle =
+          allowedAliceAngles[
+            Math.min(
+              allowedAliceAngles.length - 1,
+              Math.floor(aliceSelectionSample * allowedAliceAngles.length),
+            )
+          ];
+        lockedBobAngle =
+          allowedBobAngles[
+            Math.min(
+              allowedBobAngles.length - 1,
+              Math.floor(bobSelectionSample * allowedBobAngles.length),
+            )
+          ];
+        angleSelectionSamples = [
+          aliceSelectionSample,
+          bobSelectionSample,
+        ];
+        setAliceAngle(lockedAliceAngle);
+        setBobAngle(lockedBobAngle);
+        aliceAngleRef.current = lockedAliceAngle;
+        bobAngleRef.current = lockedBobAngle;
+      }
+
+      const selectedPair = { alice: lockedAliceAngle, bob: lockedBobAngle };
+      const selectedPool = bellPairsRef.current.some(
+        (pair) => anglePairKey(pair) === anglePairKey(selectedPair),
+      )
+        ? "bell"
+        : keyPairsRef.current.some(
+              (pair) => anglePairKey(pair) === anglePairKey(selectedPair),
+            )
+          ? "key"
+          : "discard";
       const outcomes = measureEntangledPairAtAngles(
         (lockedAliceAngle * Math.PI) / 180,
         (lockedBobAngle * Math.PI) / 180,
@@ -814,7 +1027,9 @@ export default function QKDSimulator() {
       );
       const iteration = iterationRef.current + 1;
       iterationRef.current = iteration;
-      const eveRandom = lockedEve ? samples[5] : undefined;
+      const eveRandom = lockedEve
+        ? readSample(5 + (lockedAuto ? 2 : 0))
+        : undefined;
       const eveAngle =
         eveRandom === undefined ? undefined : eveRandom * 2 * Math.PI;
       const bobRaw =
@@ -840,9 +1055,11 @@ export default function QKDSimulator() {
         bobRandom: randomBob,
         eveRandom,
         eveAngle,
+        angleSelectionSamples,
         aliceVisualAngle: randomAliceVisual * 360,
         bobVisualAngle:
           (eveAngle ?? randomBobVisual * 2 * Math.PI) * (180 / Math.PI),
+        animationScale: pairAnimationScale(target, lockedEve),
         phase: "traveling",
         aliceMeasured: false,
       };
@@ -865,14 +1082,15 @@ export default function QKDSimulator() {
   useEffect(() => {
     if (!activePair) return;
     const iteration = activePair.iteration;
+    const speed = activePair.animationScale;
     const aliceTimer = schedule(() => {
       const current = activeRef.current;
       if (!current || current.iteration !== iteration) return;
       setActivePair({ ...current, aliceMeasured: true });
       setStatus(`Alice measured pair ${iteration}`);
-    }, 1_050);
+    }, 1_050 * speed);
 
-    const bobDelay = activePair.eveIntercepted ? 2_500 : 1_950;
+    const bobDelay = (activePair.eveIntercepted ? 2_500 : 1_950) * speed;
     const interceptTimer = activePair.eveIntercepted
       ? schedule(() => {
           const current = activeRef.current;
@@ -884,8 +1102,8 @@ export default function QKDSimulator() {
             if (!intercepted || intercepted.iteration !== iteration) return;
             setActivePair({ ...intercepted, phase: "replacement" });
             setStatus(`Eve sent replacement photon · Bob measuring`);
-          }, 350);
-        }, 1_000)
+          }, 350 * speed);
+        }, 1_000 * speed)
       : undefined;
 
     const bobTimer = schedule(() => {
@@ -912,6 +1130,9 @@ export default function QKDSimulator() {
           randomValues: {
             alice: measured.aliceRandom,
             relation: measured.relationRandom,
+            ...(measured.angleSelectionSamples === undefined
+              ? {}
+              : { angleSelection: measured.angleSelectionSamples }),
             ...(measured.eveAngle === undefined
               ? {}
               : { evePolarization: measured.eveRandom }),
@@ -924,12 +1145,35 @@ export default function QKDSimulator() {
         setResults(resultsRef.current);
         setActivePair(null);
         if (runningRef.current) {
-          setStatus(`Pair ${iteration} stored · preparing next pair`);
-          schedule(() => void launchNextPair(), 240);
+          if (resultsRef.current.length >= ITERATION_LIMIT) {
+            setStatus(`Pair ${iteration} stored · completing transmission`);
+            schedule(() => {
+              if (!runningRef.current) return;
+              runningRef.current = false;
+              setIsRunning(false);
+              setStatus("Transmission complete · 256 pairs");
+            }, 240 * speed);
+          } else if (
+            resultsRef.current.length >=
+            iterationTarget(iterationLimitValueRef.current)
+          ) {
+            setStatus(`Pair ${iteration} stored · pausing at target`);
+            schedule(() => {
+              if (!runningRef.current) return;
+              runningRef.current = false;
+              setIsRunning(false);
+              setStatus(
+                `Paused at iteration ${resultsRef.current.length} · raise or clear the target to continue, or compare results`,
+              );
+            }, 240 * speed);
+          } else {
+            setStatus(`Pair ${iteration} stored · preparing next pair`);
+            schedule(() => void launchNextPair(), 240 * speed);
+          }
         } else {
           setStatus(`Stopped · ${resultsRef.current.length} complete pairs stored`);
         }
-      }, 320);
+      }, 320 * speed);
     }, bobDelay);
 
     return () => {
@@ -973,6 +1217,19 @@ export default function QKDSimulator() {
       return;
     }
 
+    if (!isValidIterationLimit(iterationLimitValue)) {
+      const message = "Iteration target must be a whole number from 1 to 256.";
+      setStatus(message);
+      return;
+    }
+    const target = iterationTarget(iterationLimitValue);
+    if (target <= results.length) {
+      setStatus(
+        `Raise the iteration target above ${results.length}, or clear it, before continuing.`,
+      );
+      return;
+    }
+
     if (bellAliceAngles.length < 2 || bellBobAngles.length < 2) {
       const message =
         "Bell test cannot be performed without a minimum of two angles for Alice and Bob.";
@@ -983,6 +1240,13 @@ export default function QKDSimulator() {
     if (bellAliceAngles.length !== bellBobAngles.length) {
       const message =
         "Select the same number of analyzer angles for Alice and Bob before starting the Bell test.";
+      setSetupNotice(message);
+      setStatus(message);
+      return;
+    }
+    if (haveSameAngleSet(bellAliceAngles, bellBobAngles)) {
+      const message =
+        "Alice and Bob must select different angle sets; one shared angle is allowed.";
       setSetupNotice(message);
       setStatus(message);
       return;
@@ -1013,6 +1277,14 @@ export default function QKDSimulator() {
     }
 
     setSetupNotice("");
+    if (engineRef.current) {
+      runningRef.current = true;
+      setIsRunning(true);
+      setStatus(`Transmission resumed · continuing after pair ${results.length}`);
+      void launchNextPair();
+      return;
+    }
+
     startingRef.current = true;
     setIsStarting(true);
     setStatus("Initializing environmental randomness…");
@@ -1150,14 +1422,38 @@ export default function QKDSimulator() {
     !isComparing &&
     results.length > 0 &&
     comparisonRows.length === results.length;
-  const progress = (results.length / ITERATION_LIMIT) * 100;
+  const progressTarget = iterationLimitValid
+    ? currentIterationTarget
+    : ITERATION_LIMIT;
+  const progress = Math.min(100, (results.length / progressTarget) * 100);
+  const isFinishingStop = !!activePair && !isRunning && !isStarting;
+  const iterationComplete = results.length >= ITERATION_LIMIT;
+  const isRunButtonStopping = isRunning || isStarting;
+  const runButtonLabel = isRunButtonStopping
+    ? "STOP"
+    : isFinishingStop
+      ? "FINISHING…"
+      : iterationComplete
+        ? "COMPLETE"
+        : results.length > 0
+          ? "CONTINUE"
+          : "START";
+  const runButtonDisabled =
+    isFinishingStop ||
+    isComparing ||
+    comparisonRows.length > 0 ||
+    !!security ||
+    (!isRunButtonStopping &&
+      (iterationComplete ||
+        !iterationLimitValid ||
+        (results.length > 0 && !canContinue)));
   const currentAngle = (party: "alice" | "bob") => {
     if (!activePair) return "—";
     const base =
       party === "alice"
         ? activePair.aliceVisualAngle
         : activePair.bobVisualAngle;
-    const rotation = normalizeAngle(
+    const rotation = normalizeVisualizationAngle(
       base + elapsed * (party === "alice" ? 0.045 : -0.045),
     );
     return `${rotation.toFixed(1)}°`;
@@ -1188,10 +1484,75 @@ export default function QKDSimulator() {
           </span>
         </a>
         <div className="topbar-right">
-          <span className="live-indicator"><i />SIMULATOR ONLINE</span>
-          <span className="version-tag">v1.10</span>
+          <span className="version-tag">v1.20</span>
+          <button
+            className="info-button"
+            type="button"
+            aria-label="How to operate the simulator"
+            aria-haspopup="dialog"
+            aria-controls="simulator-help-dialog"
+            onClick={() => {
+              const dialog = helpDialogRef.current;
+              if (dialog && !dialog.open) {
+                dialog.showModal();
+                setIsHelpOpen(true);
+              }
+            }}
+          >
+            i
+          </button>
         </div>
       </header>
+
+      <dialog
+        ref={helpDialogRef}
+        className="help-dialog"
+        id="simulator-help-dialog"
+        aria-labelledby="simulator-help-title"
+        aria-modal="true"
+        onClose={() => setIsHelpOpen(false)}
+        onClick={(event) => {
+          if (event.target === event.currentTarget) {
+            event.currentTarget.close();
+          }
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.currentTarget.close();
+          }
+        }}
+      >
+        <div className="help-dialog-header">
+          <div>
+            <span className="section-index">SIMULATOR GUIDE</span>
+            <h2 id="simulator-help-title">How to operate the simulator</h2>
+            <p>Follow these steps to run and review an E91 simulation.</p>
+          </div>
+          <form method="dialog">
+            <button
+              className="help-dialog-close"
+              type="submit"
+              aria-label="Close simulator guide"
+              autoFocus
+            >
+              ×
+            </button>
+          </form>
+        </div>
+        <ol className="help-step-list">
+          <li>Select at least two Bell-test angles for Alice and Bob, using the same number for each, then generate the Bell-test pairs. Matching-angle pairs already in the key pool are skipped.</li>
+          <li>Review both pair pools and add or remove pairs as needed; combinations in neither pool are discarded.</li>
+          <li>Choose the pair correlation and Manual or Auto angle selection; in Manual mode, set angles with the polarizer dials.</li>
+          <li>Toggle Eve interception during a run to apply it to subsequent pairs and simulate partial eavesdropping; optionally set a target from 1 to 256 (blank uses the 256-pair limit).</li>
+          <li>Press Start to transmit; the same button becomes Stop while the simulation is running.</li>
+          <li>When a target is reached, raise or clear it and press Continue to resume, or compare the collected results.</li>
+          <li>Press Compare to assign each measured pair to the Bell-test, key-generation, or discard pool.</li>
+          <li>Run the CHSH Bell test to check the Bell-test measurements and determine whether key generation is unlocked.</li>
+          <li>Review the final key if unlocked, or press Reset to clear the current simulation.</li>
+          <li>Randomness is seeded with timing samples and weather readings from five generated locations via the Weather API; if weather is unavailable, the simulator uses a browser cryptographic seed instead.</li>
+        </ol>
+      </dialog>
 
       <section className="intro-row">
         <div>
@@ -1199,15 +1560,50 @@ export default function QKDSimulator() {
           <h1>Quantum Key Distribution <em>Simulator</em></h1>
           <p>Choose Bell-test and key-generation angle pools before transmitting entangled photon pairs.</p>
         </div>
-        <div className="mode-control">
-          <div className="micro-label">PAIR CORRELATION</div>
-          <div className="segmented-control" role="group" aria-label="Entanglement mode">
-            <button type="button" className={mode === "correlated" ? "selected" : ""} onClick={() => setMode("correlated")} disabled={configurationLocked}>
-              <span className="mode-symbol">↗↗</span> CORRELATED
-            </button>
-            <button type="button" className={mode === "anticorrelated" ? "selected" : ""} onClick={() => setMode("anticorrelated")} disabled={configurationLocked}>
-              <span className="mode-symbol">↗↙</span> ANTICORRELATED
-            </button>
+        <div className="mode-control mode-control-groups">
+          <div className="mode-control-group">
+            <div className="micro-label">PAIR CORRELATION</div>
+            <div className="segmented-control" role="group" aria-label="Entanglement mode">
+              <button type="button" className={mode === "correlated" ? "selected" : ""} onClick={() => setMode("correlated")} disabled={configurationLocked}>
+                <span className="mode-symbol">↗↗</span> CORRELATED
+              </button>
+              <button type="button" className={mode === "anticorrelated" ? "selected" : ""} onClick={() => setMode("anticorrelated")} disabled={configurationLocked}>
+                <span className="mode-symbol">↗↙</span> ANTICORRELATED
+              </button>
+            </div>
+          </div>
+          <div className="mode-control-group">
+            <div className="micro-label">POLARIZER ANGLES</div>
+            <div className="segmented-control angle-selection-control" role="group" aria-label="Polarizer angle selection mode">
+              <button
+                type="button"
+                className={angleSelectionMode === "manual" ? "selected" : ""}
+                onClick={() => setAngleSelectionMode("manual")}
+                disabled={configurationLocked}
+              >
+                <svg className="mode-symbol mode-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                  <circle cx="8" cy="5" r="2.5" fill="currentColor" />
+                  <path d="M3 14c.4-2.7 2.2-4.2 5-4.2s4.6 1.5 5 4.2" fill="currentColor" />
+                </svg>
+                MANUAL
+              </button>
+              <button
+                type="button"
+                className={angleSelectionMode === "auto" ? "selected" : ""}
+                onClick={() => setAngleSelectionMode("auto")}
+                disabled={configurationLocked}
+              >
+                <svg className="mode-symbol mode-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                  <rect x="2.5" y="5.5" width="11" height="8" rx="2" fill="none" stroke="currentColor" strokeWidth="1.5" />
+                  <path d="M8 2.5v3" fill="none" stroke="currentColor" strokeLinecap="round" strokeWidth="1.5" />
+                  <circle cx="8" cy="2.5" r=".8" fill="currentColor" />
+                  <circle cx="5.5" cy="9" r=".8" fill="currentColor" />
+                  <circle cx="10.5" cy="9" r=".8" fill="currentColor" />
+                  <path d="M5.5 11.5h5" fill="none" stroke="currentColor" strokeLinecap="round" strokeWidth="1.5" />
+                </svg>
+                AUTO
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -1224,7 +1620,7 @@ export default function QKDSimulator() {
         </div>
         <p className="pool-intro">
           Bell-test and key-generation pairs are separate. Any generated pair in neither pool is measured as discard.
-          360° is equivalent to 0°, so each physical setting appears once.
+          Analyzer settings are unique modulo 180°, so each physical orientation appears once.
         </p>
         <section className="bell-angle-settings" aria-labelledby="bell-angle-settings-title">
           <div className="pool-card-heading">
@@ -1281,7 +1677,7 @@ export default function QKDSimulator() {
             <p className="pool-help">
               The default pool pairs matching settings (0°,0°), (22.5°,22.5°), (45°,45°), and so on. Add or remove pairs as needed.
             </p>
-            <div className="key-pair-editor">
+            <div className="angle-pair-editor">
               <label>
                 ALICE
                 <select
@@ -1343,8 +1739,44 @@ export default function QKDSimulator() {
               <span className="pool-count">{bellPairs.length} PAIRS</span>
             </div>
             <p className="pool-help">
-              Generated from the selected Alice and Bob settings. Remove any pair to move it to discard.
+              Generated from the selected Alice and Bob settings. Matching-angle pairs already in the key pool are skipped; add or remove pairs as needed.
             </p>
+            <div className="angle-pair-editor" role="group" aria-label="Add a Bell-test angle pair">
+              <label>
+                ALICE
+                <select
+                  aria-label="Alice angle for a Bell-test pair"
+                  value={newBellAliceAngle}
+                  disabled={configurationLocked}
+                  onChange={(event) => setNewBellAliceAngle(Number(event.target.value))}
+                >
+                  {ANALYZER_ANGLES.map((angle) => (
+                    <option key={angle} value={angle}>{formatAngle(angle)}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                BOB
+                <select
+                  aria-label="Bob angle for a Bell-test pair"
+                  value={newBellBobAngle}
+                  disabled={configurationLocked}
+                  onChange={(event) => setNewBellBobAngle(Number(event.target.value))}
+                >
+                  {ANALYZER_ANGLES.map((angle) => (
+                    <option key={angle} value={angle}>{formatAngle(angle)}</option>
+                  ))}
+                </select>
+              </label>
+              <button
+                className="action-button"
+                type="button"
+                onClick={addBellPair}
+                disabled={configurationLocked}
+              >
+                ADD BELL PAIR
+              </button>
+            </div>
             <div className="pool-pair-list" aria-label="Bell-test angle pairs">
               {bellPairs.length ? bellPairs.map((pair) => (
                 <div className="pool-pair-row" key={anglePairKey(pair)}>
@@ -1358,7 +1790,7 @@ export default function QKDSimulator() {
                     REMOVE
                   </button>
                 </div>
-              )) : <p className="pool-empty">No Bell-test pairs. Generate a valid pool before starting.</p>}
+              )) : <p className="pool-empty">No Bell-test pairs. Add or generate pairs before starting.</p>}
             </div>
           </section>
         </div>
@@ -1414,12 +1846,13 @@ export default function QKDSimulator() {
               </div>
             </div>
           </div>
-          <svg
-            className="optical-svg"
-            viewBox="0 0 1000 340"
-            role="img"
-            aria-label="Entanglement experiment: Alice, photon source, Eve interception point, Bob analyzer"
-          >
+          <div className="optical-diagram">
+            <svg
+              className="optical-svg"
+              viewBox="0 0 1000 340"
+              role="img"
+              aria-label="Entanglement experiment: Alice, photon source, Eve interception point, Bob analyzer"
+            >
             <defs>
               <linearGradient id="alicePath" x1="1" x2="0">
                 <stop offset="0" stopColor="#199ed8" stopOpacity=".8" />
@@ -1441,7 +1874,9 @@ export default function QKDSimulator() {
                 party="alice"
                 angle={aliceAngle}
                 onAngleChange={setAliceAngle}
-                disabled={isComparing || !!security}
+                disabled={
+                  angleSelectionMode === "auto" || isComparing || !!security
+                }
               />
             </foreignObject>
             <text x="250" y="230" textAnchor="middle" className="basis-label-svg">{formatAngle(aliceAngle)}</text>
@@ -1458,7 +1893,9 @@ export default function QKDSimulator() {
                 party="bob"
                 angle={bobAngle}
                 onAngleChange={setBobAngle}
-                disabled={isComparing || !!security}
+                disabled={
+                  angleSelectionMode === "auto" || isComparing || !!security
+                }
               />
             </foreignObject>
             <text x="710" y="230" textAnchor="middle" className="basis-label-svg">{formatAngle(bobAngle)}</text>
@@ -1469,12 +1906,26 @@ export default function QKDSimulator() {
             <text x="776" y="78" textAnchor="middle" className="detector-label">D₀</text>
             <text x="776" y="277" textAnchor="middle" className="detector-label">D₁</text>
 
-            <g className={`eve-unit ${eveEnabled ? "eve-on" : ""} ${activePair?.phase === "intercepted" ? "eve-capturing" : ""} ${activePair?.phase === "replacement" ? "eve-sending" : ""}`}>
+            <g className={`eve-unit ${activePairEveEnabled ? "eve-on" : ""} ${activePair?.phase === "intercepted" ? "eve-capturing" : ""} ${activePair?.phase === "replacement" ? "eve-sending" : ""}`}>
               <circle cx="570" cy="174" r="25" className="eve-ring" />
-              <circle cx="570" cy="174" r="15" className="eve-core" />
+              <circle
+                cx="570"
+                cy="174"
+                r="15"
+                className="eve-core"
+                style={
+                  activePair
+                    ? {
+                        animationDuration: `${
+                          500 * activePair.animationScale
+                        }ms`,
+                      }
+                    : undefined
+                }
+              />
               <path d="M 563 174 H 577 M 570 167 V 181" className="eve-cross" />
               <text x="570" y="224" textAnchor="middle" className="apparatus-label">EVE</text>
-              <text x="570" y="239" textAnchor="middle" className="apparatus-caption">{eveEnabled ? "INTERCEPT / RESEND" : "SECURE CHANNEL"}</text>
+              <text x="570" y="239" textAnchor="middle" className="apparatus-caption">{activePairEveEnabled ? "INTERCEPT / RESEND" : "SECURE CHANNEL"}</text>
             </g>
 
             <g className="source-unit">
@@ -1504,7 +1955,24 @@ export default function QKDSimulator() {
                 )}
               </>
             )}
-          </svg>
+            </svg>
+            <div className="mobile-bench-labels" aria-hidden="true">
+              <span className="mobile-bench-label mobile-alice-name">ALICE</span>
+              <span className="mobile-bench-label mobile-alice-angle">{formatAngle(aliceAngle)}</span>
+              <span className="mobile-bench-label mobile-alice-apparatus">PBS</span>
+              <span className="mobile-bench-label mobile-alice-caption">BEAM SPLITTER</span>
+              <span className="mobile-bench-label mobile-source-name">ENTANGLED SOURCE</span>
+              <span className="mobile-bench-label mobile-source-caption">BELL-PAIR EMITTER</span>
+              <span className="mobile-bench-label mobile-eve-name">EVE</span>
+              <span className="mobile-bench-label mobile-eve-caption">
+                {activePairEveEnabled ? "INTERCEPT / RESEND" : "SECURE CHANNEL"}
+              </span>
+              <span className="mobile-bench-label mobile-bob-angle">{formatAngle(bobAngle)}</span>
+              <span className="mobile-bench-label mobile-bob-apparatus">ANALYZER</span>
+              <span className="mobile-bench-label mobile-bob-caption">POLARIZATION</span>
+              <span className="mobile-bench-label mobile-bob-name">BOB</span>
+            </div>
+          </div>
           <div className="stage-foot">
             <span>INDEPENDENT ARRIVALS</span>
             <span>
@@ -1512,7 +1980,15 @@ export default function QKDSimulator() {
                 ? `PAIR ${String(activePair.iteration).padStart(3, "0")} · ${activePair.phase.toUpperCase()}`
                 : "AWAITING PAIR"}
             </span>
-            <span>{eveEnabled ? "INTERCEPT / RESEND ENABLED" : "SECURE TRANSMISSION PATH"}</span>
+            <span>
+              {activePair
+                ? activePair.eveIntercepted
+                  ? "EVE ON FOR THIS PAIR"
+                  : "EVE OFF FOR THIS PAIR"
+                : eveEnabled
+                  ? "EVE ON FOR NEXT PAIR"
+                  : "SECURE TRANSMISSION PATH"}
+            </span>
           </div>
           {hoveredPhoton && activePair && (
             <div className={`photon-tooltip tooltip-${hoveredPhoton}`}>
@@ -1532,7 +2008,7 @@ export default function QKDSimulator() {
           <div className="eve-control">
             <div className="eve-control-copy">
               <strong>Eve interception</strong>
-              <small>{eveEnabled ? "ON — Interception active" : "OFF — Secure transmission path"}</small>
+              <small>{eveEnabled ? "ON — Next pair intercepted" : "OFF — Next pair secure"}</small>
             </div>
             <button
               className={`eve-switch ${eveEnabled ? "on" : ""}`}
@@ -1541,11 +2017,43 @@ export default function QKDSimulator() {
               aria-checked={eveEnabled}
               aria-label="Toggle Eve interception"
               onClick={() => setEveEnabled((enabled) => !enabled)}
-              disabled={isRunning || isStarting || !!activePair}
+              disabled={isStarting || isComparing || !!security}
             >
               <span />
             </button>
             <span className={`eve-state ${eveEnabled ? "on" : ""}`}>{eveEnabled ? "ON" : "OFF"}</span>
+            <label className="iteration-limit-control">
+              <span>PAUSE AT ITERATION</span>
+              <input
+                type="number"
+                min={1}
+                max={ITERATION_LIMIT}
+                step={1}
+                inputMode="numeric"
+                placeholder="256"
+                aria-label="Optional total iteration target"
+                aria-invalid={!iterationLimitValid}
+                value={iterationLimitValue}
+                onChange={(event) => setIterationLimitValue(event.target.value)}
+                disabled={
+                  isRunning ||
+                  isStarting ||
+                  !!activePair ||
+                  isComparing ||
+                  !!security ||
+                  iterationComplete
+                }
+              />
+              <small className={!iterationLimitValid ? "invalid" : ""}>
+                {iterationComplete
+                  ? "256-iteration limit reached."
+                  : !iterationLimitValid
+                  ? "Enter a whole number from 1 to 256."
+                  : results.length > 0 && !canContinue
+                    ? `Raise above ${results.length} or clear to continue.`
+                    : "Optional · blank uses 256"}
+              </small>
+            </label>
           </div>
           <div className="bench-footnote">
             <span><b>!</b> Polarization marker is a changing visualization, not a pre-existing measurable photon state.</span>
@@ -1557,15 +2065,19 @@ export default function QKDSimulator() {
       <section className="control-strip">
         <div className="run-controls">
           <button
-            className="start-button"
+            className={`start-button ${isRunButtonStopping ? "stop-active" : ""}`}
             type="button"
-            onClick={() => void start()}
-            disabled={isRunning || isStarting || !!activePair || iterationRef.current >= ITERATION_LIMIT || comparisonRows.length > 0 || !!security}
+            onClick={() => {
+              if (isRunButtonStopping) {
+                stop();
+              } else {
+                void start();
+              }
+            }}
+            disabled={runButtonDisabled}
           >
-            <span aria-hidden="true">▶</span>{isStarting ? "INITIALIZING…" : "START"}
-          </button>
-          <button className="stop-button" type="button" onClick={stop} disabled={!isRunning && !isStarting}>
-            <span aria-hidden="true">■</span> STOP
+            <span aria-hidden="true">{isRunButtonStopping ? "■" : "▶"}</span>
+            {runButtonLabel}
           </button>
           <button className="reset-button" type="button" onClick={reset} disabled={isRunning || isStarting || isComparing}>
             RESET
@@ -1576,7 +2088,7 @@ export default function QKDSimulator() {
           </div>
         </div>
         <div className="progress-block">
-          <div className="progress-heading"><span>ITERATION</span><strong>{results.length} <small>/ {ITERATION_LIMIT}</small></strong></div>
+          <div className="progress-heading"><span>ITERATION</span><strong>{results.length} <small>/ {progressTarget}</small></strong></div>
           <div className="progress-track"><span style={{ width: `${progress}%` }} /></div>
         </div>
       </section>
@@ -1762,9 +2274,9 @@ export default function QKDSimulator() {
       </details>
 
       <footer className="page-footer">
-        <div className="footer-description">
+        {/* <div className="footer-description">
           <span>Statistical Bell-pair simulation · Educational security check · NOT a loophole-free Bell test</span>
-        </div>
+        </div> */}
         <div className="footer-attribution">
           <span>Designed &amp; Developed by <span className="footer-name">Rohit C</span></span>
           <div className="footer-contact">
